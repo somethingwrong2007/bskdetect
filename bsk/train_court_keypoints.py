@@ -47,6 +47,7 @@ from bsk.perceive.court_keypoints import (
     DetectedKeypoint,
     KeypointConfig,
 )
+from bsk.perceive.court_partial import FULL_COURT_SCOPE, court_scope_roi
 
 INPUT_HW = (640, 640)
 OUTPUT_HW = (320, 320)
@@ -92,6 +93,10 @@ class Sample:
     keypoints: np.ndarray  # (16, 3), COCO x/y/visibility in source pixels
     source_hw: tuple[int, int]
     metric_keypoints: np.ndarray | None = None  # original sparse human labels
+    # Training supervision is three-state: 2=visible, 0=known absent, -1=unlabeled.
+    # Sparse real COCO data cannot prove that every zero label is absent; those
+    # unknown entries are down-weighted negatives instead of full-confidence labels.
+    supervised_visibility: np.ndarray | None = None
 
 
 def _keypoint_category(data: dict) -> dict:
@@ -177,8 +182,17 @@ def prepare(args: argparse.Namespace) -> None:
     print(json.dumps(summaries, ensure_ascii=False, indent=2))
 
 
-def _render_synthetic_court(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """Render one full-court broadcast-like frame with exact projective labels."""
+def _render_synthetic_court(
+    rng: np.random.Generator, composition: str = "full"
+) -> tuple[np.ndarray, np.ndarray]:
+    """Render one projective court frame with exact labels.
+
+    ``full`` preserves the original geometry-validation renderer. Training can
+    additionally request half-court, close-up, and court-free crops so presence
+    learns spatial visibility instead of assuming every landmark always exists.
+    """
+    if composition not in {"full", "half", "close", "no_court"}:
+        raise ValueError(f"unknown synthetic composition: {composition}")
     size = INPUT_HW[0]
     style = int(rng.integers(0, 3))
     if style == 0:
@@ -260,7 +274,47 @@ def _render_synthetic_court(rng: np.random.Generator) -> tuple[np.ndarray, np.nd
     inside = ((pixels[:, 0] >= 0) & (pixels[:, 0] < size) &
               (pixels[:, 1] >= 0) & (pixels[:, 1] < size) & ~occluded)
     points = np.column_stack([pixels, inside.astype(np.float32) * 2.0]).astype(np.float32)
-    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB), points
+    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+    if composition == "no_court":
+        # Court-free broadcast/audience frames provide hard presence negatives
+        # without teaching the model that an off-screen point sits on a border.
+        image = np.clip(
+            rng.uniform(28, 105, (size, size, 1))
+            + rng.normal(0, rng.uniform(2.0, 8.0), (size, size, 3)),
+            0, 255,
+        ).astype(np.uint8)
+        for _ in range(int(rng.integers(8, 24))):
+            x0, y0 = int(rng.integers(0, size - 20)), int(rng.integers(0, size - 20))
+            w, h = int(rng.integers(8, 50)), int(rng.integers(8, 35))
+            color = tuple(int(value) for value in rng.uniform(35, 190, 3))
+            cv2.rectangle(image, (x0, y0), (x0 + w, y0 + h), color, -1)
+        points[:, 2] = 0.0
+        return image, points
+
+    if composition == "half":
+        x0 = 0 if rng.random() < 0.5 else size // 2
+        y0, crop_w, crop_h = 0, size // 2, size
+    elif composition == "close":
+        crop_w = crop_h = int(rng.integers(180, 321))
+        visible = np.flatnonzero(points[:, 2] > 0)
+        if len(visible) and rng.random() < 0.8:
+            center = points[int(rng.choice(visible)), :2]
+        else:
+            center = rng.uniform(0, size, 2)
+        x0 = int(np.clip(center[0] - crop_w / 2, 0, size - crop_w))
+        y0 = int(np.clip(center[1] - crop_h / 2, 0, size - crop_h))
+    else:
+        return image, points
+
+    image = image[y0:y0 + crop_h, x0:x0 + crop_w]
+    image = cv2.resize(image, (size, size), interpolation=cv2.INTER_LINEAR)
+    points[:, 0] = (points[:, 0] - x0) * size / crop_w
+    points[:, 1] = (points[:, 1] - y0) * size / crop_h
+    inside = ((points[:, 0] >= 0) & (points[:, 0] < size) &
+              (points[:, 1] >= 0) & (points[:, 1] < size) & (points[:, 2] > 0))
+    points[~inside] = (0, 0, 0)
+    return image, points
 
 
 def generate_synthetic(args: argparse.Namespace) -> None:
@@ -268,8 +322,11 @@ def generate_synthetic(args: argparse.Namespace) -> None:
     root = Path(args.output) / args.split
     root.mkdir(parents=True, exist_ok=True)
     images, annotations = [], []
+    compositions = (["full"] * 30 + ["half"] * 35 + ["close"] * 25 + ["no_court"] * 10)
     for index in range(args.count):
-        image, points = _render_synthetic_court(rng)
+        composition = (args.composition if args.composition != "mixed"
+                       else compositions[int(rng.integers(len(compositions)))])
+        image, points = _render_synthetic_court(rng, composition)
         file_name = f"synthetic_{index:05d}.jpg"
         cv2.imwrite(str(root / file_name), cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
                     [cv2.IMWRITE_JPEG_QUALITY, 92])
@@ -278,8 +335,10 @@ def generate_synthetic(args: argparse.Namespace) -> None:
         annotations.append({"id": index, "image_id": index, "category_id": 1,
                             "bbox": [0, 0, INPUT_HW[1], INPUT_HW[0]], "area": INPUT_HW[0] * INPUT_HW[1],
                             "iscrowd": 0, "keypoints": points.reshape(-1).tolist(),
+                            "supervised_visibility": points[:, 2].tolist(),
+                            "composition": composition,
                             "num_keypoints": int(np.count_nonzero(points[:, 2] > 0))})
-    output = {"info": {"description": "Synthetic FIBA full-court keypoint supervision",
+    output = {"info": {"description": "Synthetic FIBA court keypoint supervision",
                        "license": "Apache-2.0"},
               "images": images, "annotations": annotations,
               "categories": [{"id": 1, "name": "court", "supercategory": "basketball-court",
@@ -288,7 +347,8 @@ def generate_synthetic(args: argparse.Namespace) -> None:
         json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
     (Path(args.output) / "dataset.json").write_text(json.dumps(
         {"input_hw": list(INPUT_HW), "keypoint_ids": list(KEYPOINT_IDS),
-         "split": args.split, "synthetic_images": args.count, "seed": args.seed},
+         "split": args.split, "synthetic_images": args.count, "seed": args.seed,
+         "composition": args.composition},
         indent=2), encoding="utf-8")
     print(f"[synthetic] {args.count} images -> {root}")
 
@@ -300,14 +360,28 @@ def load_split(root: Path, split: str) -> list[Sample]:
     if tuple(category["keypoints"]) != KEYPOINT_IDS:
         raise ValueError(f"{root} keypoint order does not match the runtime contract")
     images = {image["id"]: image for image in data["images"]}
+    manifest_path = root.parent / "dataset.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    synthetic_split = "synthetic_images" in manifest
     samples = []
     for annotation in data["annotations"]:
         image = images[annotation["image_id"]]
+        points = np.asarray(annotation["keypoints"], np.float32).reshape(-1, 3)
         sparse = annotation.get("source_keypoints", annotation["keypoints"])
-        samples.append(Sample(root / image["file_name"],
-                              np.asarray(annotation["keypoints"], np.float32).reshape(-1, 3),
+        explicit_supervision = annotation.get("supervised_visibility")
+        if explicit_supervision is not None:
+            supervised = np.asarray(explicit_supervision, np.float32).reshape(-1)
+        elif synthetic_split or "source_keypoints" in annotation:
+            # Rendered/densified labels are complete: an off-screen or occluded
+            # point is a real negative rather than an unannotated unknown.
+            supervised = points[:, 2].copy()
+        else:
+            # Original sparse human labels only prove the positive locations.
+            # Keep their zeros for metrics and use weak negatives for training.
+            supervised = np.where(points[:, 2] > 0, 2.0, -1.0).astype(np.float32)
+        samples.append(Sample(root / image["file_name"], points,
                               (int(image["height"]), int(image["width"])),
-                              np.asarray(sparse, np.float32).reshape(-1, 3)))
+                              np.asarray(sparse, np.float32).reshape(-1, 3), supervised))
     if not samples:
         raise ValueError(f"no samples in {root}")
     return samples
@@ -788,9 +862,17 @@ class CourtDataset:
 
     def __getitem__(self, index: int):
         image, points = _resize_sample(self.samples[index])
+        supervised = (self.samples[index].supervised_visibility.copy()
+                      if self.samples[index].supervised_visibility is not None
+                      else points[:, 2].copy())
         if self.training:
             rng = np.random.default_rng(self.seed + index + int(np.random.randint(0, 2 ** 31 - 1)))
             image, points = augment(image, points, rng)
+            # A labelled point moved out of frame by augmentation becomes a
+            # known negative. Unknown sparse labels stay unknown (-1).
+            supervised[(supervised > 0) & (points[:, 2] <= 0)] = 0.0
+        else:
+            supervised = points[:, 2].copy()
         metric_keypoints = (self.samples[index].metric_keypoints
                             if self.samples[index].metric_keypoints is not None
                             else self.samples[index].keypoints)
@@ -798,7 +880,7 @@ class CourtDataset:
         source_height, source_width = self.samples[index].source_hw
         metric_points[:, 0] *= INPUT_HW[1] / source_width
         metric_points[:, 1] *= INPUT_HW[0] / source_height
-        return (image, points[:, :2].astype(np.float32), points[:, 2].astype(np.float32),
+        return (image, points[:, :2].astype(np.float32), supervised.astype(np.float32),
                 np.asarray(self.samples[index].source_hw, np.int32),
                 metric_points[:, :2].astype(np.float32), metric_points[:, 2].astype(np.float32))
 
@@ -959,16 +1041,29 @@ def make_targets(points, visibility, torch, sigma: float = 1.8):
     y = points[:, :, 1] / OUTPUT_SCALE
     gaussian = torch.exp(-(((grid_x[None, None] - x[:, :, None, None]) ** 2 +
                             (grid_y[None, None] - y[:, :, None, None]) ** 2) / (2 * sigma ** 2)))
-    # COCO visibility is 0=unlabeled, 1=occluded, 2=visible. Both presence BCE
-    # and the heatmap target need a binary present/absent label, not raw 0/1/2.
-    target_visibility = (visibility > 0).to(dtype=gaussian.dtype)
-    return gaussian * target_visibility[:, :, None, None], target_visibility
+    # COCO visibility is 0=unlabeled, 1=occluded, 2=visible. Training uses a
+    # three-state target: positive, known negative, and uncertain (-1). Uncertain
+    # sparse real labels receive only a weak negative rather than a full target.
+    positive = visibility > 0
+    target_visibility = torch.where(visibility >= 0, positive.to(dtype=gaussian.dtype),
+                                    torch.full_like(visibility, -1.0, dtype=gaussian.dtype))
+    return gaussian * positive[:, :, None, None].to(dtype=gaussian.dtype), target_visibility
 
 
-def loss_fn(heatmaps, presence, targets, visibility, torch):
+def loss_fn(heatmaps, presence, targets, visibility, torch, unknown_weight: float = 0.1):
+    point_weight = torch.where(visibility >= 0, 1.0, float(unknown_weight))
+    positive = visibility > 0
     weights = 1.0 + 39.0 * targets
-    heat = ((torch.sigmoid(heatmaps) - targets) ** 2 * weights).mean()
-    present = torch.nn.functional.binary_cross_entropy_with_logits(presence, visibility)
+    pixel_error = (torch.sigmoid(heatmaps) - targets) ** 2 * weights
+    spatial = heatmaps.shape[-2] * heatmaps.shape[-1]
+    # An all-unknown batch with unknown_weight=0 has no supervised signal. Keep
+    # it finite (and zero-gradient) rather than producing a 0/0 NaN.
+    normalizer = point_weight.sum().clamp_min(1e-6)
+    heat = (pixel_error * point_weight[:, :, None, None]).sum() / (
+        normalizer * spatial)
+    present_per_point = torch.nn.functional.binary_cross_entropy_with_logits(
+        presence, positive.to(dtype=presence.dtype), reduction="none")
+    present = (present_per_point * point_weight).sum() / normalizer
     return heat + 0.25 * present, heat, present
 
 
@@ -994,6 +1089,12 @@ def evaluate(model, loader, device, torch) -> dict:
     ground_truth_h = 0
     reprojection_errors = []
     corner_errors = []
+    partial_published_h = 0
+    partial_accurate_h = 0
+    partial_ground_truth_h = 0
+    partial_reprojection_errors = []
+    partial_corner_errors = []
+    partial_scope_counts = {"half_court_A": 0, "half_court_B": 0}
     runtime_cfg = KeypointConfig()
     solver = object.__new__(CourtKeypointTracker)
     solver.cfg = runtime_cfg
@@ -1046,20 +1147,40 @@ def evaluate(model, loader, device, torch) -> dict:
                 ]
                 H, _H_inv, solved, error = solver._solve_labeled(
                     detections, (source_height, source_width), runtime_cfg.min_matches)
-                if H is None:
+                published_scope = None
+                if H is not None:
+                    publish_conf = CourtKeypointTracker._publication_confidence(solved)
+                    if (publish_conf >= runtime_cfg.min_publish_conf and
+                            solver._publishable_support(solved, runtime_cfg)):
+                        published_scope = FULL_COURT_SCOPE
+                if published_scope is None:
+                    partial = solver._solve_best_partial(
+                        detections, (source_height, source_width))
+                    if partial is not None:
+                        published_scope, H, _H_inv, solved, error = partial
+                if published_scope is None:
                     continue
-                publish_conf = CourtKeypointTracker._publication_confidence(solved)
-                if publish_conf < runtime_cfg.min_publish_conf:
-                    continue
-                published_h += 1
-                reprojection_errors.append(float(error))
+
+                is_partial = published_scope != FULL_COURT_SCOPE
+                if is_partial:
+                    partial_published_h += 1
+                    partial_scope_counts[published_scope] += 1
+                    partial_reprojection_errors.append(float(error))
+                    evaluation_points = court_scope_roi(published_scope)
+                else:
+                    published_h += 1
+                    reprojection_errors.append(float(error))
+                    evaluation_points = WORLD_POINTS
 
                 metric_sample = np.column_stack([metric_np[batch_index],
                                                 metric_visibility_np[batch_index]])
                 truth_world_to_pixel, residuals = _fit_label_homography(metric_sample)
                 if truth_world_to_pixel is None:
                     continue
-                ground_truth_h += 1
+                if is_partial:
+                    partial_ground_truth_h += 1
+                else:
+                    ground_truth_h += 1
                 to_input = np.diag([INPUT_HW[1] / source_width,
                                     INPUT_HW[0] / source_height, 1.0])
                 from_input = np.linalg.inv(to_input)
@@ -1069,15 +1190,21 @@ def evaluate(model, loader, device, torch) -> dict:
                 predicted_input_to_world = H @ from_input
                 predicted_world_to_input = np.linalg.inv(predicted_input_to_world)
                 projected = cv2.perspectiveTransform(
-                    WORLD_POINTS.reshape(-1, 1, 2), predicted_world_to_input
+                    evaluation_points.reshape(-1, 1, 2), predicted_world_to_input
                 ).reshape(-1, 2)
                 truth = cv2.perspectiveTransform(
-                    WORLD_POINTS.reshape(-1, 1, 2), truth_world_to_pixel
+                    evaluation_points.reshape(-1, 1, 2), truth_world_to_pixel
                 ).reshape(-1, 2)
                 errors = np.linalg.norm(projected - truth, axis=1)
-                corner_errors.extend(float(value) for value in errors)
-                if float(np.median(errors)) <= 20.0 and float(np.percentile(errors, 90)) <= 35.0:
-                    accurate_h += 1
+                if is_partial:
+                    partial_corner_errors.extend(float(value) for value in errors)
+                    accurate = (float(np.median(errors)) <= 10.0 and
+                                float(np.percentile(errors, 90)) <= 20.0)
+                    partial_accurate_h += int(accurate)
+                else:
+                    corner_errors.extend(float(value) for value in errors)
+                    if float(np.median(errors)) <= 20.0 and float(np.percentile(errors, 90)) <= 35.0:
+                        accurate_h += 1
 
     denominator = max(1, visible_count)
     return {"visible": visible_count,
@@ -1106,7 +1233,21 @@ def evaluate(model, loader, device, torch) -> dict:
             "homography_reproj_median_px": float(np.median(reprojection_errors))
             if reprojection_errors else None,
             "homography_corner_median_px": float(np.median(corner_errors)) if corner_errors else None,
-            "homography_corner_p90_px": float(np.percentile(corner_errors, 90)) if corner_errors else None}
+            "homography_corner_p90_px": float(np.percentile(corner_errors, 90)) if corner_errors else None,
+            "partial_homography_publish_rate": partial_published_h / max(1, image_count),
+            "partial_homography_publish_accuracy": partial_accurate_h / max(1, partial_published_h),
+            "partial_homography_evaluated_accuracy": partial_accurate_h / max(1, partial_ground_truth_h),
+            "partial_homography_accurate_rate": partial_accurate_h / max(1, image_count),
+            "partial_homography_evaluable_rate": partial_ground_truth_h / max(1, image_count),
+            "partial_homography_false_publish_rate": (
+                (partial_ground_truth_h - partial_accurate_h) / max(1, partial_ground_truth_h)),
+            "partial_homography_reproj_median_px": (
+                float(np.median(partial_reprojection_errors)) if partial_reprojection_errors else None),
+            "partial_homography_corner_median_px": (
+                float(np.median(partial_corner_errors)) if partial_corner_errors else None),
+            "partial_homography_corner_p90_px": (
+                float(np.percentile(partial_corner_errors, 90)) if partial_corner_errors else None),
+            "partial_homography_scope_counts": partial_scope_counts}
 
 
 def checkpoint_score(real: dict, synthetic: dict | None = None) -> float:
@@ -1117,6 +1258,8 @@ def checkpoint_score(real: dict, synthetic: dict | None = None) -> float:
                 - 0.25 * real.get("homography_false_publish_rate", 0.0))
     return (real["gated_pck10"] + 0.35 * synthetic["gated_pck10"]
             + 0.60 * synthetic["homography_accurate_rate"]
+            + 0.35 * real.get("homography_accurate_rate", 0.0)
+            + 0.10 * real.get("presence_recall", 0.0)
             - 0.05 * real["absent_fpr"] - 0.05 * synthetic["absent_fpr"]
             - 0.15 * synthetic["homography_false_publish_rate"]
             - 0.25 * real.get("homography_false_publish_rate", 0.0))
@@ -1139,12 +1282,21 @@ def train(args: argparse.Namespace) -> None:
     root = Path(args.data)
     train_samples = load_split(root, "train")
     valid_samples = load_split(root, "valid")
+    real_count = len(train_samples)
     synthetic_count = 0
+    synthetic_composition = None
     if args.synthetic_data:
         synthetic_samples = load_split(Path(args.synthetic_data), "train")
         synthetic_count = len(synthetic_samples)
-        train_samples = train_samples + synthetic_samples
-        print(f"[data] added {synthetic_count} synthetic full-court samples")
+        synthetic_manifest_path = Path(args.synthetic_data).parent / "dataset.json"
+        synthetic_manifest = (json.loads(synthetic_manifest_path.read_text(encoding="utf-8"))
+                              if synthetic_manifest_path.exists() else {})
+        synthetic_composition = synthetic_manifest.get("composition")
+        # Repeat real frames with independent augmentation instead of letting
+        # the larger rendered split dominate each epoch.
+        train_samples = train_samples * args.real_repeat + synthetic_samples
+        print(f"[data] real={real_count} repeat={args.real_repeat} "
+              f"added {synthetic_count} synthetic full/partial-court samples")
     train_set = CourtDataset(train_samples, True, args.seed)
     valid_set = CourtDataset(valid_samples, False, args.seed)
     loader_args = dict(num_workers=args.workers, pin_memory=device.type == "cuda",
@@ -1186,6 +1338,14 @@ def train(args: argparse.Namespace) -> None:
               f"selection_score={best_score:.5f}", flush=True)
     stale = 0
     params = sum(parameter.numel() for parameter in model.parameters())
+    training_config = {
+        "seed": args.seed, "lr": args.lr, "batch": args.batch,
+        "epochs_requested": args.epochs, "real_repeat": args.real_repeat,
+        "unknown_label_weight": args.unknown_label_weight,
+        "synthetic_composition": synthetic_composition,
+        "pretrained": args.pretrained, "amp": args.amp,
+        "device": str(device),
+    }
     print(f"[model] {params / 1e6:.3f}M parameters; train={len(train_set)} valid={len(valid_set)} "
           f"device={device} input={INPUT_HW} heatmap={OUTPUT_HW}")
 
@@ -1201,7 +1361,9 @@ def train(args: argparse.Namespace) -> None:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=scaler.is_enabled()):
                 heatmaps, presence = model(images)
-                loss, heat, present = loss_fn(heatmaps, presence, targets, target_visibility, torch)
+                loss, heat, present = loss_fn(
+                    heatmaps, presence, targets, target_visibility, torch,
+                    unknown_weight=args.unknown_label_weight)
             if not all(torch.isfinite(value).all() for value in
                        (images, points, visibility, heatmaps, presence, loss)):
                 raise RuntimeError(
@@ -1230,6 +1392,7 @@ def train(args: argparse.Namespace) -> None:
               f"heat={totals[1] / steps_per_epoch:.5f} presence={totals[2] / steps_per_epoch:.5f} "
               f"pck5={metrics['pck5']:.4f} pck10={metrics['pck10']:.4f} "
               f"pck20={metrics['pck20']:.4f} gated_pck10={metrics['gated_pck10']:.4f} "
+              f"presence={metrics['presence_recall']:.4f} conf={metrics['mean_conf']:.4f} "
               f"H_publish={metrics['homography_publish_rate']:.4f} "
               f"H_accurate={metrics['homography_accurate_rate']:.4f} "
               f"H_corner_med={metrics['homography_corner_median_px'] or 0:.1f} "
@@ -1242,6 +1405,9 @@ def train(args: argparse.Namespace) -> None:
         torch.save({"model": current_state, "keypoint_ids": list(KEYPOINT_IDS),
                     "input_hw": list(INPUT_HW), "architecture": args.architecture,
                     "synthetic_train_images": synthetic_count,
+                    "real_train_images": real_count,
+                    "unknown_label_weight": args.unknown_label_weight,
+                    "training_config": training_config,
                     "metrics": metrics, "synthetic_valid_metrics": synthetic_metrics,
                     "checkpoint_score": score, "epoch": start_epoch + epoch + 1},
                    output.with_name(f"{output.stem}_last.pt"))
@@ -1251,6 +1417,9 @@ def train(args: argparse.Namespace) -> None:
             torch.save({"model": best_state, "keypoint_ids": list(KEYPOINT_IDS),
                         "input_hw": list(INPUT_HW), "architecture": args.architecture,
                         "synthetic_train_images": synthetic_count,
+                        "real_train_images": real_count,
+                        "unknown_label_weight": args.unknown_label_weight,
+                        "training_config": training_config,
                         "metrics": metrics, "synthetic_valid_metrics": synthetic_metrics,
                         "checkpoint_score": score, "epoch": start_epoch + epoch + 1}, output)
             stale = 0
@@ -1348,13 +1517,35 @@ def export(args: argparse.Namespace) -> dict:
         "source": "Roboflow basketball-court-detection-2 v22, CC BY 4.0",
         "source_url": "https://universe.roboflow.com/roboflow-jvuqo/basketball-court-detection-2",
         "license_url": "https://creativecommons.org/licenses/by/4.0/",
-        "changes": "Selected/reordered 16 of 33 keypoints; added projective full-court synthetic "
-                   "training images; original sparse human labels retained for evaluation.",
+        "changes": "Selected/reordered 16 of 33 keypoints; added projective full/half/close-up "
+                   "and court-free synthetic training images; original sparse human labels "
+                   "retained for evaluation.",
         "source_mapping": SOURCE_TO_TARGET,
         "architecture": architecture,
         "synthetic_train_images": state.get("synthetic_train_images", 0),
+        "real_train_images": state.get("real_train_images"),
+        "unknown_label_weight": state.get("unknown_label_weight"),
+        "training_config": state.get("training_config"),
+        "publication_gate": {
+            "min_conf": KeypointConfig.min_conf,
+            "min_publish_conf": KeypointConfig.min_publish_conf,
+            "min_matches": KeypointConfig.min_matches,
+            "min_inlier_ratio": KeypointConfig.min_inlier_ratio,
+            "ransac_px": KeypointConfig.ransac_px,
+            "max_reproj_px": KeypointConfig.max_reproj_px,
+        },
+        "partial_scope_gate": {
+            "scopes": ["half_court_A", "half_court_B"],
+            "min_inliers": 5,
+            "strict_leave_one_out": True,
+            "max_leave_one_out_px": max(18.0, KeypointConfig.ransac_px * 1.5),
+            "max_roi_corner_drift_px": 35.0,
+        },
         "training": state.get("metrics", {}),
         "synthetic_valid": state.get("synthetic_valid_metrics"),
+        "test_acceptance": state.get("test_acceptance"),
+        "test_usage": state.get("test_usage"),
+        "release_status": state.get("release_status"),
         "checkpoint_score": state.get("checkpoint_score"),
         "export_parity": {"coordinate_max_abs_diff_px": coordinate_error,
                           "confidence_max_abs_diff": confidence_error},
@@ -1395,6 +1586,10 @@ def main() -> None:
     synthetic_parser.add_argument("--split", choices=["train", "valid", "test"], default="train")
     synthetic_parser.add_argument("--count", type=int, default=1200)
     synthetic_parser.add_argument("--seed", type=int, default=17)
+    synthetic_parser.add_argument(
+        "--composition", choices=["mixed", "full", "half", "close", "no_court"], default="mixed",
+        help="mixed includes full/half/close-up/court-free frames for presence training",
+    )
     synthetic_parser.set_defaults(func=generate_synthetic)
 
     train_parser = sub.add_parser("train", help="train the 16-point heatmap model")
@@ -1412,6 +1607,10 @@ def main() -> None:
     train_parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True,
                               help="use ImageNet weights for the ResNet-18 encoder")
     train_parser.add_argument("--lr", type=float, default=2e-3)
+    train_parser.add_argument("--real-repeat", type=int, default=2,
+                              help="real-frame repetitions per epoch when synthetic data is enabled")
+    train_parser.add_argument("--unknown-label-weight", type=float, default=0.1,
+                              help="loss weight for unproven absent labels in sparse real data")
     train_parser.add_argument("--seed", type=int, default=17)
     train_parser.add_argument("--patience", type=int, default=12)
     train_parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=False,

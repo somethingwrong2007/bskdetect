@@ -13,7 +13,8 @@
 检测优先使用可选的 16 点 ONNX 模型；权重缺失时使用 CLAHE + Shi-Tomasi 特征点 +
 鲁棒直线拟合，并由拟合线求交点，再在已有可信机位或点位足够时做有界 RANSAC 匹配。
 没有语义模型且没有历史机位时，局部边线/特写无法唯一确定全场坐标，此时明确返回
-配准失效而不是猜一个 H。
+配准失效而不是猜一个 H。语义点足够时另可发布 A/B 半场作用域 H；该 H 只在对应
+世界 ROI 内被视为可信，不会冒充已经约束住另一半的全场标定。
 
 所有状态只使用当前帧和过去帧；不预取未来帧。硬切会清空历史并强制重新推理/RANSAC，
 摇移使用光流位移辅助点位跟踪并平滑单应。低于置信门限或支撑不足时 H/H_inv 均为 None。
@@ -35,6 +36,14 @@ import numpy as np
 
 from bsk.calibrate import Calibration
 from bsk.court import FIBA
+from bsk.perceive.court_partial import (
+    FULL_COURT_SCOPE,
+    HALF_COURT_SCOPES,
+    apply_calibration_scope,
+    court_scope_roi,
+    plausible_scoped_homography,
+    point_in_scope,
+)
 
 N_KEYPOINTS = 16
 DEFAULT_WEIGHTS = Path(os.environ.get("BSK_COURT_KP_WEIGHTS", "data/models/court_keypoints16.onnx"))
@@ -125,6 +134,7 @@ class KeypointConfig:
     retry_every: int = 3
     min_conf: float = 0.35
     min_publish_conf: float = 0.55
+    min_inlier_ratio: float = 0.75
     min_matches: int = 4
     ransac_px: float = 14.0
     max_reproj_px: float = 22.0
@@ -171,6 +181,8 @@ class CourtKeypointResult:
     H: np.ndarray | None = None
     H_inv: np.ndarray | None = None
     line_families: int = 0
+    scope: str = FULL_COURT_SCOPE
+    world_roi: list[list[float]] | None = None
     stats: dict = field(default_factory=dict)
 
     def to_calibration(self) -> Calibration | None:
@@ -182,6 +194,9 @@ class CourtKeypointResult:
             keypoints_used=int(self.inliers), court_model="FIBA",
             timestamp=float(self.timestamp),
         )
+        apply_calibration_scope(cal, self.scope)
+        if self.world_roi is not None:
+            cal.world_roi = [list(map(float, point)) for point in self.world_roi]
         cal.source = f"court_keypoints:{self.source}"
         return cal
 
@@ -200,6 +215,8 @@ class CourtKeypointResult:
             "reproj_error_px": (round(float(self.reproj_error_px), 3)
                                if np.isfinite(self.reproj_error_px) else None),
             "line_families": int(self.line_families),
+            "scope": self.scope,
+            "world_roi": self.world_roi,
             # H 是像素→世界；失效时两个矩阵都为 null，避免旧 H 被误用。
             "H": self.H.tolist() if self.valid and self.H is not None else None,
             "H_inv": self.H_inv.tolist() if self.valid and self.H_inv is not None else None,
@@ -460,16 +477,19 @@ class CourtKeypointTracker:
         self._last_detections: list[DetectedKeypoint] = []
         self._last_result: CourtKeypointResult | None = None
         self._last_source = "none"
+        self._last_scope = "none"
         self._last_infer = -10**9
         self._last_attempt = -10**9
         self._last_valid = 0.0
         self._shape: tuple[int, int] | None = None
-        self.stats = {"inferences": 0, "hard_cuts": 0, "failures": 0, "line_aids": 0}
+        self.stats = {"inferences": 0, "hard_cuts": 0, "failures": 0,
+                      "line_aids": 0, "partial_publishes": 0}
 
     def _reset_h(self, reason: str) -> None:
         self._H = self._H_inv = None
         self._last_detections = []
         self._last_source = "none"
+        self._last_scope = "none"
         self._last_valid = 0.0
         if self._last_result is not None:
             self._last_result.reason = reason
@@ -579,11 +599,29 @@ class CourtKeypointTracker:
             return False
 
     @staticmethod
+    def _plausible_for_scope(H_inv: np.ndarray, shape: tuple[int, int],
+                             scope: str) -> bool:
+        if scope == FULL_COURT_SCOPE:
+            return CourtKeypointTracker._plausible(H_inv, shape)
+        return plausible_scoped_homography(H_inv, scope, shape)
+
+    @staticmethod
     def _stable_labeled_support(world: np.ndarray, pixel: np.ndarray,
-                                H_inv: np.ndarray, cfg: KeypointConfig) -> bool:
+                                H_inv: np.ndarray, cfg: KeypointConfig,
+                                *, stability_polygon: np.ndarray | None = None,
+                                strict_leave_one_out: bool = False) -> bool:
         """Reject collinear/underdetermined fits that look perfect only in-sample."""
         if len(world) < 4 or not np.isfinite(world).all() or not np.isfinite(pixel).all():
             return False
+        if stability_polygon is None:
+            stability_polygon = np.asarray([
+                [-FIBA.half_length, -FIBA.half_width],
+                [FIBA.half_length, -FIBA.half_width],
+                [FIBA.half_length, FIBA.half_width],
+                [-FIBA.half_length, FIBA.half_width],
+            ], np.float64)
+        else:
+            stability_polygon = np.asarray(stability_polygon, np.float64)
         max_area = 0.0
         for first, second, third in itertools.combinations(range(len(world)), 3):
             a, b, c = world[[first, second, third]]
@@ -596,10 +634,7 @@ class CourtKeypointTracker:
         if float(cv2.contourArea(hull)) < 400.0:
             return False
         if len(world) >= 5:
-            reference = _project(H_inv, np.asarray([
-                [-FIBA.half_length, -FIBA.half_width], [FIBA.half_length, -FIBA.half_width],
-                [FIBA.half_length, FIBA.half_width], [-FIBA.half_length, FIBA.half_width],
-            ], np.float64))
+            reference = _project(H_inv, stability_polygon)
             held_out_errors = []
             corner_drift = []
             for held_out in range(len(world)):
@@ -609,21 +644,32 @@ class CourtKeypointTracker:
                     return False
                 predicted = _project(candidate, world[held_out:held_out + 1])[0]
                 held_out_errors.append(float(np.linalg.norm(predicted - pixel[held_out])))
-                corner_drift.extend(np.linalg.norm(_project(candidate, np.asarray([
-                    [-FIBA.half_length, -FIBA.half_width], [FIBA.half_length, -FIBA.half_width],
-                    [FIBA.half_length, FIBA.half_width], [-FIBA.half_length, FIBA.half_width],
-                ], np.float64)) - reference, axis=1).tolist())
-            if (float(np.median(held_out_errors)) > max(18.0, cfg.ransac_px * 1.5) or
-                    float(np.median(corner_drift)) > 35.0):
+                corner_drift.extend(np.linalg.norm(
+                    _project(candidate, stability_polygon) - reference, axis=1).tolist())
+            held_out_limit = max(18.0, cfg.ransac_px * 1.5)
+            if strict_leave_one_out:
+                # Half-court publication has very few structural points. A
+                # median can hide one catastrophic four-point subset, which is
+                # exactly the failure mode reported for broadcast half-courts.
+                # Require every leave-one-out refit to remain usable.
+                if (float(np.max(held_out_errors)) > held_out_limit or
+                        float(np.max(corner_drift)) > 35.0):
+                    return False
+            elif (float(np.median(held_out_errors)) > held_out_limit or
+                  float(np.median(corner_drift)) > 35.0):
                 return False
         return True
 
     def _solve_labeled(
         self, detections: list[DetectedKeypoint], shape: tuple[int, int], min_matches: int,
+        *, scope: str = FULL_COURT_SCOPE,
     ) -> tuple[np.ndarray | None, np.ndarray | None, list[DetectedKeypoint], float]:
+        court_scope_roi(scope)  # validate the scope before fitting
         named = []
         for d in detections:
             if d.name not in KEYPOINT_INDEX or d.world is None:
+                continue
+            if not point_in_scope(d.world, scope):
                 continue
             named.append(d)
         if len(named) < max(4, min_matches):
@@ -642,7 +688,7 @@ class CourtKeypointTracker:
             H = np.linalg.inv(H_inv)
         except np.linalg.LinAlgError:
             return None, None, named, float("inf")
-        if not self._plausible(H_inv, shape):
+        if not self._plausible_for_scope(H_inv, shape, scope):
             return None, None, named, float("inf")
         if mask is None:
             return None, None, named, float("inf")
@@ -663,12 +709,41 @@ class CourtKeypointTracker:
         err = float(np.median(errors[keep]))
         if not np.isfinite(err) or err > self.cfg.max_reproj_px:
             return None, None, named, float("inf")
-        if not self._stable_labeled_support(world[keep], pixel[keep], H_inv, self.cfg):
+        if not self._stable_labeled_support(
+                world[keep], pixel[keep], H_inv, self.cfg,
+                stability_polygon=court_scope_roi(scope),
+                strict_leave_one_out=scope in HALF_COURT_SCOPES):
             return None, None, named, float("inf")
         out = []
         for d, is_in in zip(named, keep):
             out.append(DetectedKeypoint(d.name, d.pixel, d.confidence, d.world, bool(is_in)))
         return H, H_inv, out, err
+
+    def _solve_best_partial(
+        self, detections: list[DetectedKeypoint], shape: tuple[int, int],
+    ) -> tuple[str, np.ndarray, np.ndarray, list[DetectedKeypoint], float] | None:
+        """Fit the best supported half-court scope without weakening full-court gates."""
+        candidates = []
+        for scope in HALF_COURT_SCOPES:
+            scoped = [d for d in detections if d.world is not None and
+                      point_in_scope(d.world, scope)]
+            # Four points determine a homography but provide no leave-one-out
+            # redundancy. Partial publication therefore requires five inliers.
+            if len(scoped) < 5:
+                continue
+            H, H_inv, matched, err = self._solve_labeled(scoped, shape, 5, scope=scope)
+            if H is None or H_inv is None or not self._publishable_support(matched, self.cfg):
+                continue
+            confidence = self._publication_confidence(matched)
+            if confidence < self.cfg.min_publish_conf:
+                continue
+            inliers = sum(d.inlier for d in matched)
+            candidates.append((inliers, -float(err), scope, H, H_inv, matched, err))
+        if not candidates:
+            return None
+        _inliers, _negative_err, scope, H, H_inv, matched, err = max(
+            candidates, key=lambda item: (item[0], item[1]))
+        return scope, H, H_inv, matched, err
 
     def _match_prior(
         self, detections: list[DetectedKeypoint], shape: tuple[int, int],
@@ -834,22 +909,36 @@ class CourtKeypointTracker:
 
     def _smooth(
         self, H: np.ndarray, H_inv: np.ndarray, mode: str, shape: tuple[int, int],
+        scope: str = FULL_COURT_SCOPE,
     ) -> tuple[np.ndarray, np.ndarray]:
         if self._H_inv is None or mode in ("hard_cut", "initial"):
             return H, H_inv
-        raw = _project(H_inv, REFERENCE_POINTS)
-        prev = _project(self._H_inv, REFERENCE_POINTS)
+        if self._last_scope != scope:
+            # A previous full-court or opposite-half matrix does not constrain
+            # the new scope; smoothing against it would import unobserved
+            # geometry instead of only reducing same-scope jitter.
+            return H, H_inv
+        reference = REFERENCE_POINTS
+        if scope in HALF_COURT_SCOPES:
+            reference = np.asarray([
+                point for point in REFERENCE_POINTS if point_in_scope(point, scope)
+            ], np.float64)
+            if len(reference) < 4:
+                return H, H_inv
+        raw = _project(H_inv, reference)
+        prev = _project(self._H_inv, reference)
         drift = float(np.median(np.linalg.norm(raw - prev, axis=1))) / max(math.hypot(*shape), 1)
         alpha = {"static": 0.30, "pan": 0.58, "zoom": 0.42}.get(mode, 0.50)
         if drift > 0.06:
             alpha = max(alpha, 0.78)
         ema = alpha * raw + (1.0 - alpha) * prev
         try:
-            smooth_inv, _ = cv2.findHomography(REFERENCE_POINTS, ema, 0)
+            smooth_inv, _ = cv2.findHomography(reference, ema, 0)
             smooth = np.linalg.inv(smooth_inv)
         except (cv2.error, np.linalg.LinAlgError):
             return H, H_inv
-        if not np.all(np.isfinite(smooth)) or not self._plausible(smooth_inv, shape):
+        if (not np.all(np.isfinite(smooth)) or
+                not self._plausible_for_scope(smooth_inv, shape, scope)):
             return H, H_inv
         return smooth, smooth_inv
 
@@ -861,12 +950,22 @@ class CourtKeypointTracker:
         mean_conf = float(np.mean(confs)) if confs else 0.0
         return float(np.clip(mean_conf * (0.65 + 0.35 * ratio), 0.0, 1.0))
 
+    @staticmethod
+    def _publishable_support(detections: list[DetectedKeypoint],
+                             cfg: KeypointConfig) -> bool:
+        """Reject a four-point fit when most confident semantic points disagree."""
+        inliers = sum(detection.inlier for detection in detections)
+        ratio = inliers / max(len(detections), 1)
+        return inliers >= max(4, cfg.min_matches) and ratio >= cfg.min_inlier_ratio
+
     def _make_valid(
         self, n: int, now: float, mode: str, transition: str, source: str,
         H: np.ndarray, H_inv: np.ndarray, detections: list[DetectedKeypoint],
         err: float, observation: LineObservation, shape: tuple[int, int],
+        scope: str = FULL_COURT_SCOPE,
     ) -> CourtKeypointResult:
-        H, H_inv = self._smooth(H, H_inv, mode, shape)
+        court_scope_roi(scope)
+        H, H_inv = self._smooth(H, H_inv, mode, shape, scope)
         families, line_quality, _shift, line_residual = self._line_support(
             H_inv, observation, shape)
         if source in ("line_aid", "keypoints+lines"):
@@ -888,7 +987,11 @@ class CourtKeypointTracker:
             confidence = float(np.clip(0.25 + 0.60 * line_quality, 0.0, 0.85))
         if source in ("line_aid", "keypoints+lines"):
             confidence *= 0.75 + 0.25 * line_quality
-        if source in ("onnx", "classical+prior") and confidence < self.cfg.min_publish_conf:
+        semantic_source = (source in ("onnx", "classical+prior") or
+                           source.startswith("onnx_half_court_"))
+        if semantic_source and (
+                confidence < self.cfg.min_publish_conf or
+                not self._publishable_support(detections, self.cfg)):
             self._reset_h("low_confidence")
             self.stats["failures"] += 1
             return empty_result(n, now, n, mode, transition, "low_confidence",
@@ -896,12 +999,16 @@ class CourtKeypointTracker:
         self._H, self._H_inv = H, H_inv
         self._last_detections = [d for d in visible if d.inlier]
         self._last_source = source
+        self._last_scope = scope
+        if scope in HALF_COURT_SCOPES:
+            self.stats["partial_publishes"] += 1
         self._last_valid = now
         self._last_result = CourtKeypointResult(
             frame=n, timestamp=now, inference_frame=n, mode=mode, transition=transition,
             valid=True, reason="ok", source=source, confidence=confidence,
             inliers=len(confs), reproj_error_px=float(err), keypoints=visible,
-            H=H, H_inv=H_inv, line_families=families, stats=dict(self.stats),
+            H=H, H_inv=H_inv, line_families=families,
+            scope=scope, world_roi=court_scope_roi(scope).tolist(), stats=dict(self.stats),
         )
         return self._last_result
 
@@ -916,8 +1023,9 @@ class CourtKeypointTracker:
             return empty_result(n, now, self._last_infer, mode, transition,
                                  "stale", "none", stats)
         confidence = self._last_result.confidence * math.exp(-max(age, 0.0))
-        if (self._last_source in ("onnx", "classical+prior")
-                and confidence < self.cfg.min_publish_conf):
+        semantic_source = (self._last_source in ("onnx", "classical+prior") or
+                           self._last_source.startswith("onnx_half_court_"))
+        if semantic_source and confidence < self.cfg.min_publish_conf:
             self._reset_h("low_confidence")
             return empty_result(n, now, self._last_infer, mode, transition,
                                  "low_confidence", "none", stats)
@@ -925,7 +1033,7 @@ class CourtKeypointTracker:
         if mode == "pan" and np.all(np.isfinite(flow)) and float(np.linalg.norm(flow)) > 0.05:
             T = np.asarray([[1.0, 0.0, flow[0]], [0.0, 1.0, flow[1]], [0.0, 0.0, 1.0]])
             candidate = T @ self._H_inv
-            if self._plausible(candidate, self._shape):
+            if self._plausible_for_scope(candidate, self._shape, self._last_scope):
                 self._H_inv = candidate
                 self._H = np.linalg.inv(candidate)
         for d in self._last_detections:
@@ -945,7 +1053,9 @@ class CourtKeypointTracker:
             source="temporal", confidence=confidence,
             inliers=self._last_result.inliers, reproj_error_px=self._last_result.reproj_error_px,
             keypoints=visible, H=self._H, H_inv=self._H_inv,
-            line_families=self._last_result.line_families, stats=dict(stats),
+            line_families=self._last_result.line_families,
+            scope=self._last_scope, world_roi=self._last_result.world_roi,
+            stats=dict(stats),
         )
         return self._last_result
 
@@ -1012,7 +1122,21 @@ class CourtKeypointTracker:
             if len(named) >= 4:
                 H, H_inv, matched, err = self._solve_labeled(
                     named, shape, 4 if len(named) < self.cfg.min_matches else self.cfg.min_matches)
+            if H is not None and source in ("onnx", "classical+prior"):
+                publication_conf = self._publication_confidence(matched)
+                if (publication_conf < self.cfg.min_publish_conf or
+                        not self._publishable_support(matched, self.cfg)):
+                    # A fitted H is not publishable when confidence or inlier
+                    # support is insufficient. Drop it before fallback so the
+                    # half-court and classical paths below still get a chance.
+                    H = H_inv = None
             if H is None and used_model:
+                partial = self._solve_best_partial(named, shape)
+                if partial is not None:
+                    scope, H, H_inv, matched, err = partial
+                    return self._make_valid(
+                        frame, now, mode, transition, f"onnx_{scope}",
+                        H, H_inv, matched, err, observation, shape, scope=scope)
                 # Having four detections does not guarantee a usable H. If the
                 # semantic fit fails, keep the classical fallback alive instead
                 # of returning low_confidence without checking the court lines.

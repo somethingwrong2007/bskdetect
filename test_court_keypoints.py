@@ -234,6 +234,20 @@ def test_publication_confidence_penalizes_rejected_detections():
     assert ck.CourtKeypointTracker._publication_confidence(detections) == pytest.approx(expected)
 
 
+def test_semantic_publication_requires_consistent_inlier_majority():
+    cfg = ck.KeypointConfig(weights="missing-test-model.onnx")
+    support = ck.CourtKeypointTracker._publishable_support
+    detections = [
+        ck.DetectedKeypoint(name, (0.0, 0.0), 0.9, world, index < 4)
+        for index, (name, world) in enumerate(ck.KEYPOINT_SPECS[:6])
+    ]
+    assert not support(detections, cfg)
+    assert support(detections[:4], cfg)
+    detections[4] = ck.DetectedKeypoint(
+        detections[4].name, (0.0, 0.0), 0.9, detections[4].world, True)
+    assert support(detections[:5], cfg)
+
+
 def test_marginal_semantic_confidence_is_not_published(H_inv):
     tr = tracker(H_inv)
     tr.model.conf = 0.45
@@ -329,6 +343,221 @@ def draw_court(H_inv):
     return rgb
 
 
+def partial_homography(side: str) -> np.ndarray:
+    """Map one half court into view while sending the opposite half to infinity."""
+    if side == "A":
+        return np.asarray([[80.0, 0.0, 300.0], [0.0, 60.0, 400.0],
+                           [0.08, 0.0, 1.0]], np.float64)
+    return np.asarray([[80.0, 0.0, 1620.0], [0.0, 60.0, 400.0],
+                       [-0.08, 0.0, 1.0]], np.float64)
+
+
+def partial_indices(side: str) -> list[int]:
+    return [index for index, (_name, world) in enumerate(ck.KEYPOINT_SPECS)
+            if (world[0] >= 0.0 if side == "A" else world[0] <= 0.0)]
+
+
+def partial_model(H_inv: np.ndarray, side: str, indices: list[int] | None = None):
+    projected = ck._project(H_inv, ck.WORLD_POINTS)
+    selected = partial_indices(side) if indices is None else indices
+    return lambda _rgb: [
+        ck.DetectedKeypoint(ck.KEYPOINT_IDS[index],
+                            tuple(map(float, projected[index])), 0.99)
+        for index in selected
+    ]
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_half_court_scope_publishes_when_full_court_is_implausible(side):
+    H_inv = partial_homography(side)
+    tr = tracker(H_inv, every_n=1)
+    tr.model.predict = partial_model(H_inv, side)
+
+    result = tr.update(0, image())
+
+    assert result.valid, result.reason
+    assert result.scope == f"half_court_{side}"
+    assert result.source == f"onnx_half_court_{side}"
+    assert result.inliers >= 5
+    assert result.world_roi == ck.court_scope_roi(result.scope).tolist()
+    assert not ck.CourtKeypointTracker._plausible(result.H_inv, image().shape[:2])
+    assert np.allclose(result.H @ result.H_inv, np.eye(3), atol=1e-6)
+
+
+def test_half_court_scope_rejects_any_catastrophic_leave_one_out_refit():
+    # Four near-collinear supports plus one opposite-sideline point pass the
+    # historical median drift gate, but deleting one support sends an ROI
+    # corner hundreds of pixels away. Partial publication must reject this.
+    world = np.asarray([
+        [0.0, -7.52678347],
+        [3.5, -7.48192025],
+        [7.0, -7.43480000],
+        [10.5, -7.45264595],
+        [7.0, 7.5],
+    ], np.float64)
+    H_inv = np.asarray([[20.0, 0.0, 100.0],
+                        [0.0, 20.0, 320.0],
+                        [0.0, 0.0, 1.0]], np.float64)
+    pixel = ck._project(H_inv, world)
+    roi = ck.court_scope_roi("half_court_A")
+
+    assert ck.CourtKeypointTracker._stable_labeled_support(
+        world, pixel, H_inv, ck.KeypointConfig(), stability_polygon=roi)
+    assert not ck.CourtKeypointTracker._stable_labeled_support(
+        world, pixel, H_inv, ck.KeypointConfig(), stability_polygon=roi,
+        strict_leave_one_out=True)
+
+
+def test_half_court_scope_requires_five_inliers_for_leave_one_out_redundancy():
+    H_inv = partial_homography("A")
+    tr = tracker(H_inv, every_n=1)
+    tr.model.predict = partial_model(H_inv, "A", [2, 3, 4, 5])
+
+    result = tr.update(0, image())
+
+    assert not result.valid
+    assert result.H is None and result.H_inv is None
+    assert tr.stats["partial_publishes"] == 0
+
+
+def test_half_court_scope_rejects_four_inliers_plus_confident_outlier():
+    H_inv = partial_homography("A")
+    tr = tracker(H_inv, every_n=1)
+    tr.model.predict = partial_model(H_inv, "A", [2, 3, 4, 5])
+    original = tr.model.predict
+
+    def predict(rgb):
+        detections = original(rgb)
+        detections.append(ck.DetectedKeypoint(ck.KEYPOINT_IDS[6], (100.0, 100.0), 0.99))
+        return detections
+
+    tr.model.predict = predict
+
+    result = tr.update(0, image())
+
+    assert not result.valid
+    assert result.H is None and result.H_inv is None
+    assert tr.stats["partial_publishes"] == 0
+
+
+def test_half_court_scope_does_not_cross_to_opposite_half():
+    H_inv = partial_homography("A")
+    tr = tracker(H_inv, every_n=1)
+    tr.model.predict = partial_model(H_inv, "B")
+
+    result = tr.update(0, image())
+
+    assert not result.valid
+    assert result.scope != "half_court_A"
+    assert tr.stats["partial_publishes"] == 0
+
+
+def test_half_court_scope_survives_temporal_carry_and_serializes_metadata():
+    H_inv = partial_homography("A")
+    tr = tracker(H_inv, every_n=3)
+    tr.model.predict = partial_model(H_inv, "A")
+
+    first = tr.update(0, image())
+    carried = tr.update(1, image())
+
+    assert first.valid and carried.valid
+    assert carried.source == "temporal"
+    assert carried.scope == "half_court_A"
+    assert carried.world_roi == first.world_roi
+    payload = carried.to_dict()
+    assert payload["scope"] == "half_court_A"
+    assert payload["world_roi"] == first.world_roi
+
+
+def test_half_court_calibration_passes_scope_aware_downstream_gates():
+    from bsk.perceive import court_map
+    from bsk.server_rt import _court_map_gate
+
+    H_inv = partial_homography("A")
+    tr = tracker(H_inv, every_n=1)
+    tr.model.predict = partial_model(H_inv, "A")
+    result = tr.update(0, image())
+    assert result.valid
+
+    cal = result.to_calibration()
+    assert cal is not None
+    assert cal.scope == "half_court_A"
+    assert cal.world_roi == result.world_roi
+    assert not cal.is_plausible(1920, 1080)
+
+    gate, H, _court = court_map._gate(
+        cal, image().shape[:2], cal.timestamp, 2.5, 25.0)
+    assert gate["ok"] and gate["scope"] == "half_court_A"
+    assert H is not None
+    assert _court_map_gate(cal, image().shape[:2])["ok"]
+
+
+def test_half_court_scope_limits_3d_ground_output(monkeypatch):
+    from types import SimpleNamespace
+    from bsk import server_rt
+
+    cal = SimpleNamespace(
+        H_inv=np.eye(3).tolist(), court_model="FIBA",
+        world_roi=ck.court_scope_roi("half_court_A").tolist())
+    monkeypatch.setattr(server_rt, "_h_gate", lambda _cal, _shape: {"ok": True})
+
+    class FakeLifter:
+        def lift_result(self, _kpts, _bbox, _H, track_id, _frame):
+            x = 5.0 if track_id == 1 else -5.0
+            ground = np.asarray([x, 0.0, 0.0], np.float64)
+            return SimpleNamespace(
+                visible=np.ones(17, dtype=bool), on_court=True,
+                kpts3d=np.zeros((17, 3)), conf=np.ones(17), stature=1.8,
+                root=ground.copy(), ground=ground, reproj_err_px=0.0)
+
+    monkeypatch.setattr(server_rt, "_get_lifter", lambda *_args: FakeLifter())
+    poses = [SimpleNamespace(track_id=track_id, kpts=np.zeros((17, 3)))
+             for track_id in (1, 2)]
+
+    players, _status = server_rt._lift_players(
+        "vid", poses, [], cal, (1080, 1920), 0)
+
+    assert [player.track_id for player in players] == [1]
+
+
+def test_half_court_world_roi_limits_player_filtering():
+    from bsk import schema
+    from bsk.perceive.court_map import filter_confident_off_court
+
+    inside = schema.Tracked(track_id=1, category="player", frame=0, x=10.0, y=0.0)
+    outside = schema.Tracked(track_id=2, category="player", frame=0, x=-10.0, y=0.0)
+    status = {
+        "calib_ok": True,
+        "reason": "ok",
+        "world_roi": ck.court_scope_roi("half_court_A").tolist(),
+        "tracks": [
+            {"track_id": 1, "observed": True, "predicted": False},
+            {"track_id": 2, "observed": True, "predicted": False},
+        ],
+    }
+
+    kept, dropped = filter_confident_off_court([inside, outside], status, margin_x_m=1.0)
+
+    assert kept == [inside]
+    assert dropped == [outside]
+
+
+def test_half_court_roi_mask_uses_scoped_world_rectangle():
+    from bsk.roi_tracking import ROITracker, apply_court_roi_from_calibration
+
+    H_inv = partial_homography("A")
+    roi_tracker = ROITracker()
+    world_roi = ck.court_scope_roi("half_court_A")
+    apply_court_roi_from_calibration(roi_tracker, H_inv, image().shape[:2], world_roi)
+
+    assert roi_tracker.court_mask is not None
+    centre = ck._project(H_inv, np.asarray([[7.0, 0.0]]))[0].astype(int)
+    assert roi_tracker.court_mask[centre[1], centre[0]] > 0
+    opposite = ck._project(H_inv, np.asarray([[-7.0, 0.0]]))[0].astype(int)
+    if 0 <= opposite[0] < 1920 and 0 <= opposite[1] < 1080:
+        assert roi_tracker.court_mask[opposite[1], opposite[0]] == 0
+
+
 def test_classical_full_court_fallback_uses_lines_and_ransac(H_inv):
     tr = ck.CourtKeypointTracker(ck.KeypointConfig(
         weights="missing.onnx", classical_hypotheses=24))
@@ -368,6 +597,33 @@ def test_model_solve_failure_still_runs_classical_fallback(H_inv):
         ck.DetectedKeypoint(name, (100.0, 100.0), 0.99)
         for name, _world in ck.KEYPOINT_SPECS[:5]
     ]
+
+    result = tr.update(0, draw_court(H_inv))
+
+    assert result.valid, result.reason
+    assert result.source in {"classical", "classical_ransac", "keypoints+lines"}
+    assert result.H is not None and result.H_inv is not None
+
+
+def test_inconsistent_semantic_support_still_runs_classical_fallback(H_inv):
+    tr = tracker(H_inv, every_n=1, classical_hypotheses=24)
+    projected = ck._project(H_inv, ck.WORLD_POINTS)
+
+    def predict(_rgb):
+        detections = [
+            ck.DetectedKeypoint(name, tuple(map(float, projected[index])), 0.99)
+            for index, (name, _world) in enumerate(ck.KEYPOINT_SPECS[:4])
+        ]
+        # Four corners define a plausible H, but the two additional confident
+        # semantic points disagree. The 4/6 support ratio must not suppress the
+        # independent classical-line fallback.
+        detections.extend([
+            ck.DetectedKeypoint(ck.KEYPOINT_IDS[4], (100.0, 100.0), 0.99),
+            ck.DetectedKeypoint(ck.KEYPOINT_IDS[5], (120.0, 120.0), 0.99),
+        ])
+        return detections
+
+    tr.model.predict = predict
 
     result = tr.update(0, draw_court(H_inv))
 

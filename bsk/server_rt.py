@@ -44,6 +44,7 @@ import numpy as np
 from bsk import calibrate, court, render, schema
 from bsk.perceive import shots as shotmod
 from bsk.perceive.court_map import CourtMapState, apply_court_coords, filter_confident_off_court
+from bsk.perceive.court_partial import calibration_plausible, calibration_world_roi
 from bsk.perceive.player_gate import (
     conservative_court_polygon, ground_point, player_quality,
     rfdetr_player_gate, safe_keypoints,
@@ -230,9 +231,15 @@ def _h_gate(cal: Optional[calibrate.Calibration], shape: tuple) -> dict:
         return st
     src = getattr(cal, "source", "line_calib")
     st["source"] = src
+    st["scope"] = getattr(cal, "scope", "full_court")
+    try:
+        court_obj = court.COURTS.get(getattr(cal, "court_model", "FIBA"), court.FIBA)
+        st["world_roi"] = calibration_world_roi(cal, court_obj).tolist()
+    except Exception:
+        st["world_roi"] = None
     try:
         H = np.asarray(cal.H_inv, dtype=np.float64)
-        plausible = bool(cal.is_plausible(w, h))
+        plausible = bool(calibration_plausible(cal, w, h))
         st["reproj_px"] = round(float(cal.reproj_error_px), 2)
         st["age_s"] = round(max(0.0, time.time() - float(getattr(cal, "timestamp", 0.0))), 2)
     except Exception as exc:
@@ -275,9 +282,15 @@ def _court_map_gate(cal: Optional[calibrate.Calibration], shape: tuple) -> dict:
     if cal is None:
         return st
     src = getattr(cal, "source", "line_calib")
+    st["scope"] = getattr(cal, "scope", "full_court")
+    try:
+        court_obj = court.COURTS.get(getattr(cal, "court_model", "FIBA"), court.FIBA)
+        st["world_roi"] = calibration_world_roi(cal, court_obj).tolist()
+    except Exception:
+        st["world_roi"] = None
     try:
         H = np.asarray(cal.H, dtype=np.float64)
-        plausible = bool(cal.is_plausible(w, h))
+        plausible = bool(calibration_plausible(cal, w, h))
         st["reproj_px"] = round(float(cal.reproj_error_px), 2)
         st["age_s"] = round(max(0.0, time.time() - float(getattr(cal, "timestamp", 0.0))), 2)
         st["source"] = src
@@ -390,6 +403,9 @@ def _lift_players(vid: str, poses: list[schema.Pose2D], objects: list[schema.Tra
     lifter = _get_lifter(vid, (int(img_shape[1]), int(img_shape[0])), court_obj)
     boxes = {o.track_id: o.bbox_px for o in objects
              if o.category == "player" and o.bbox_px}
+    world_roi = getattr(cal, "world_roi", None)
+    if world_roi is not None:
+        world_roi = np.asarray(world_roi, dtype=np.float64)
     t0 = time.time()
     out: list[Player3D] = []
     for p in poses:
@@ -399,6 +415,15 @@ def _lift_players(vid: str, poses: list[schema.Pose2D], objects: list[schema.Tra
             continue
         if not res.on_court:          # 离球场 4m 以外（观众/替补席）不输出
             continue
+        if world_roi is not None:
+            ground = np.asarray(res.ground, dtype=np.float64).reshape(-1)
+            if (ground.size < 2 or world_roi.shape != (4, 2) or
+                    not np.isfinite(world_roi).all() or not np.isfinite(ground).all()):
+                continue
+            ground_xy = ground[:2]
+            if (np.any(ground_xy < world_roi.min(axis=0) - 0.5) or
+                    np.any(ground_xy > world_roi.max(axis=0) + 0.5)):
+                continue
         out.append(Player3D(
             track_id=int(p.track_id), kpts=res.kpts3d, conf=np.asarray(res.conf, dtype=np.float64),
             visible=np.asarray(res.visible, dtype=bool), stature=float(res.stature),
@@ -822,13 +847,24 @@ def _get_court_bounds(H_world_to_pixel: np.ndarray, img_shape: tuple) -> Optiona
     return (x_min, y_min, x_max, y_max)
 
 
-def _court_polygon(H_world_to_pixel: np.ndarray, court_model: str = "FIBA") -> Optional[np.ndarray]:
-    """球场外框多边形（像素）。比外接矩形更贴合：矩形会把角落里的人群一起收进来。"""
+def _court_polygon(H_world_to_pixel: np.ndarray, court_model: str = "FIBA",
+                   world_roi: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+    """当前标定作用域的多边形（像素）；半场标定不投影未受约束的另一半。"""
     if H_world_to_pixel is None:
         return None
-    from bsk.court import COURTS, project_court_polygon
+    if world_roi is not None:
+        corners = np.asarray(world_roi, dtype=np.float64)
+        if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
+            return None
+        hom = np.hstack([corners, np.ones((4, 1), dtype=np.float64)])
+        projected = hom @ np.asarray(H_world_to_pixel, dtype=np.float64).T
+        if np.any(np.abs(projected[:, 2]) < 1e-9):
+            return None
+        poly = projected[:, :2] / projected[:, 2:3]
+    else:
+        from bsk.court import COURTS, project_court_polygon
 
-    poly = project_court_polygon(H_world_to_pixel, COURTS.get(court_model, court.FIBA))
+        poly = project_court_polygon(H_world_to_pixel, COURTS.get(court_model, court.FIBA))
     if not np.all(np.isfinite(poly)):
         return None
     return poly
@@ -986,7 +1022,9 @@ def analyze_frame_realtime(
     # Apply court ROI mask from calibration (use court->pixel matrix)
     # 掩码目前只用于运动比例统计，没必要每帧重算（1080p 填充+膨胀约几 ms）
     if H_inv_court_to_pixel is not None and n % 30 == 0:
-        apply_court_roi_from_calibration(roi_tracker, H_inv_court_to_pixel, rgb.shape)
+        apply_court_roi_from_calibration(
+            roi_tracker, H_inv_court_to_pixel, rgb.shape,
+            world_roi=getattr(cal, "world_roi", None))
 
     # 2. RF-DETR 每帧运行；RTMO 关键点默认每 2 帧更新，时序层负责补帧。
     pose_model = _get_rtmo()
@@ -1020,7 +1058,9 @@ def analyze_frame_realtime(
         ppl = rfdetr_player_gate(pose_people, rfdetr_dets, known_boxes=known_boxes)
     else:
         ppl = pose_people
-    court_poly = _court_polygon(H_inv_court_to_pixel, cal.court_model) if cal is not None else None
+    court_poly = (_court_polygon(H_inv_court_to_pixel, cal.court_model,
+                                 getattr(cal, "world_roi", None))
+                  if cal is not None else None)
     if court_poly is not None:
         court_poly = conservative_court_polygon(court_poly, rgb.shape[:2])
     court_margin = 0.0

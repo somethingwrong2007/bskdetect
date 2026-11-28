@@ -4,9 +4,11 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from bsk import train_court_keypoints as tck
 from bsk.perceive import court_keypoints as ck
 from bsk.perceive.court_keypoints import KEYPOINT_IDS
 from bsk.train_court_keypoints import (
+    CourtDataset,
     INPUT_HW,
     SOURCE_KEYPOINTS,
     SOURCE_TO_TARGET,
@@ -20,6 +22,7 @@ from bsk.train_court_keypoints import (
     decode_heatmaps,
     evaluate,
     export,
+    generate_synthetic,
     load_split,
     loss_fn,
     make_targets,
@@ -104,6 +107,17 @@ def test_checkpoint_score_prefers_accurate_geometry_over_false_publication():
     assert checkpoint_score(clean_real_h, accurate) > checkpoint_score(false_real_h, accurate)
 
 
+def test_checkpoint_score_rewards_real_presence_and_accurate_publication():
+    synthetic = _metrics(gated_pck10=0.95, homography_accurate_rate=0.85)
+    low_presence = _metrics(gated_pck10=0.86, presence_recall=0.60)
+    high_presence = _metrics(gated_pck10=0.86, presence_recall=0.90)
+    accurate_real_h = _metrics(
+        gated_pck10=0.86, presence_recall=0.90, homography_accurate_rate=0.20)
+
+    assert checkpoint_score(high_presence, synthetic) > checkpoint_score(low_presence, synthetic)
+    assert checkpoint_score(accurate_real_h, synthetic) > checkpoint_score(high_presence, synthetic)
+
+
 def test_synthetic_court_image_and_visible_coco_labels_contract():
     # Cover all three render styles, including deterministic partial occlusion.
     for seed in (11, 1, 5):
@@ -178,6 +192,146 @@ def test_convert_selects_exact_runtime_order_and_clears_offscreen(tmp_path):
     assert np.array_equal(result[KEYPOINT_IDS.index("corner_A_far")], (0, 0, 0))
     assert summary["images"] == summary["annotations"] == 1
     assert len(load_split(tmp_path / "converted", ".")) == 1
+
+
+def test_sparse_real_unknown_labels_are_weak_negatives(tmp_path):
+    source = tmp_path / "source"
+    data = _write_source(source)
+    destination = tmp_path / "converted"
+    convert_split(source, destination)
+    annotation_path = destination / "_annotations.coco.json"
+    converted = json.loads(annotation_path.read_text(encoding="utf-8"))
+    points = np.zeros((len(KEYPOINT_IDS), 3), np.float32)
+    points[0] = (12, 10, 2)
+    converted["annotations"][0]["keypoints"] = points.reshape(-1).tolist()
+    converted["annotations"][0]["num_keypoints"] = 1
+    annotation_path.write_text(json.dumps(converted), encoding="utf-8")
+
+    sample = load_split(destination, ".")[0]
+    assert sample.supervised_visibility[0] == 2.0
+    assert np.all(sample.supervised_visibility[1:] == -1.0)
+    training_item = CourtDataset([sample], True, seed=17)[0]
+    validation_item = CourtDataset([sample], False, seed=17)[0]
+    assert training_item[2][0] == 2.0
+    assert np.all(training_item[2][1:] == -1.0)
+    # Metrics still use the original COCO zeros, not the training unknown mask.
+    assert np.all(validation_item[2][1:] == 0.0)
+
+
+def test_unknown_supervision_is_a_weak_negative():
+    torch = __import__("torch")
+    points = torch.zeros(1, 3, 2)
+    visibility = torch.tensor([[-1.0, 0.0, 2.0]])
+    targets, target_visibility = make_targets(points, visibility, torch)
+    heatmaps = torch.zeros(1, 3, 320, 320, requires_grad=True)
+    presence = torch.zeros(1, 3, requires_grad=True)
+
+    total, _heat, _present = loss_fn(
+        heatmaps, presence, targets, target_visibility, torch)
+    total.backward()
+
+    assert float(targets[0, 0].abs().sum()) == 0.0
+    assert 0.0 < float(heatmaps.grad[0, 0].abs().sum()) < float(heatmaps.grad[0, 1].abs().sum())
+    assert 0.0 < float(presence.grad[0, 0].abs()) < float(presence.grad[0, 1].abs())
+
+
+def test_all_unknown_zero_weight_loss_stays_finite_and_zero_gradient():
+    torch = __import__("torch")
+    points = torch.zeros(1, 3, 2)
+    visibility = torch.full((1, 3), -1.0)
+    targets, target_visibility = make_targets(points, visibility, torch)
+    heatmaps = torch.zeros(1, 3, 320, 320, requires_grad=True)
+    presence = torch.zeros(1, 3, requires_grad=True)
+
+    total, heat, present = loss_fn(
+        heatmaps, presence, targets, target_visibility, torch, unknown_weight=0.0)
+    total.backward()
+
+    assert torch.isfinite(total) and float(total) == 0.0
+    assert torch.isfinite(heat) and float(heat) == 0.0
+    assert torch.isfinite(present) and float(present) == 0.0
+    assert torch.count_nonzero(heatmaps.grad) == 0
+    assert torch.count_nonzero(presence.grad) == 0
+
+
+def test_augmentation_updates_only_positive_supervision_when_offscreen(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    _write_source(source)
+    destination = tmp_path / "converted"
+    convert_split(source, destination)
+    annotation_path = destination / "_annotations.coco.json"
+    converted = json.loads(annotation_path.read_text(encoding="utf-8"))
+    points = np.zeros((len(KEYPOINT_IDS), 3), np.float32)
+    points[:2] = ((10, 10, 2), (20, 20, 2))
+    supervised = np.full(len(KEYPOINT_IDS), -1.0, np.float32)
+    supervised[0] = 2.0
+    supervised[2] = 0.0
+    converted["annotations"][0]["keypoints"] = points.reshape(-1).tolist()
+    converted["annotations"][0]["supervised_visibility"] = supervised.tolist()
+    annotation_path.write_text(json.dumps(converted), encoding="utf-8")
+    sample = load_split(destination, ".")[0]
+
+    def move_first_point_offscreen(image, augmented_points, _rng):
+        result = augmented_points.copy()
+        result[0] = (0, 0, 0)
+        return image, result
+
+    monkeypatch.setattr(tck, "augment", move_first_point_offscreen)
+    result_supervision = CourtDataset([sample], True, seed=17)[0][2]
+    assert result_supervision[0] == 0.0
+    assert result_supervision[1] == -1.0
+    assert result_supervision[2] == 0.0
+
+
+def test_dense_synthetic_zero_labels_remain_known_negatives(tmp_path):
+    source = tmp_path / "source"
+    _write_source(source)
+    train_root = tmp_path / "synthetic" / "train"
+    convert_split(source, train_root)
+    annotation_path = train_root / "_annotations.coco.json"
+    data = json.loads(annotation_path.read_text(encoding="utf-8"))
+    data["annotations"][0]["keypoints"] = np.zeros(
+        (len(KEYPOINT_IDS), 3), np.float32).reshape(-1).tolist()
+    annotation_path.write_text(json.dumps(data), encoding="utf-8")
+    (tmp_path / "synthetic" / "dataset.json").write_text(
+        json.dumps({"synthetic_images": 1}), encoding="utf-8")
+
+    sample = load_split(tmp_path / "synthetic", "train")[0]
+    assert np.all(sample.supervised_visibility == 0.0)
+
+
+def test_mixed_synthetic_generation_serializes_composition_and_supervision(tmp_path):
+    output = tmp_path / "synthetic"
+    generate_synthetic(SimpleNamespace(
+        seed=31, output=output, split="train", count=40, composition="mixed"))
+    data = json.loads((output / "train" / "_annotations.coco.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output / "dataset.json").read_text(encoding="utf-8"))
+
+    assert manifest["composition"] == "mixed"
+    assert {item["composition"] for item in data["annotations"]} == {
+        "full", "half", "close", "no_court"}
+    for annotation in data["annotations"]:
+        points = np.asarray(annotation["keypoints"], np.float32).reshape(-1, 3)
+        supervised = np.asarray(annotation["supervised_visibility"], np.float32)
+        assert np.array_equal(supervised, points[:, 2])
+        assert annotation["num_keypoints"] == int(np.count_nonzero(points[:, 2] > 0))
+
+
+def test_synthetic_partial_and_negative_compositions_keep_contract():
+    for composition in ("full", "half", "close", "no_court"):
+        image, points = _render_synthetic_court(
+            np.random.default_rng(31), composition=composition)
+        assert image.shape == (640, 640, 3)
+        assert image.dtype == np.uint8
+        assert points.shape == (len(KEYPOINT_IDS), 3)
+        assert set(np.unique(points[:, 2])) <= {0.0, 2.0}
+        visible = points[:, 2] == 2.0
+        assert ((points[visible, 0] >= 0) & (points[visible, 0] < INPUT_HW[1])).all()
+        assert ((points[visible, 1] >= 0) & (points[visible, 1] < INPUT_HW[0])).all()
+        if composition == "no_court":
+            assert not visible.any()
+        if composition == "full":
+            assert visible.any()
 
 
 def test_augmentation_preserves_visibility_layout():
@@ -290,6 +444,81 @@ def test_targets_and_export_wrapper_contract():
     total, heat, presence = loss_fn(
         torch.zeros(1, 16, 320, 320), torch.zeros(1, 16), targets, target_visibility, torch)
     assert float(total) >= 0.0 and float(heat) >= 0.0 and float(presence) >= 0.0
+
+
+def test_evaluate_rejects_semantic_h_with_low_inlier_ratio():
+    torch = __import__("torch")
+    H_inv = np.asarray([[16.0, 0.0, 288.0],
+                        [0.0, 16.0, 162.0],
+                        [0.00005, 0.0, 1.0]], np.float64)
+    source_height, source_width = 324, 576
+    pixels = ck._project(H_inv, ck.WORLD_POINTS)
+    pixels[:, 0] *= 640.0 / source_width
+    pixels[:, 1] *= 640.0 / source_height
+    peak_index = np.rint(pixels / 2.0).astype(int)
+
+    class MixedSupportModel:
+        def eval(self):
+            return self
+
+        def __call__(self, images):
+            heatmaps = torch.full((1, 16, 320, 320), -10.0)
+            for keypoint in range(4):
+                x, y = peak_index[keypoint]
+                heatmaps[0, keypoint, y, x] = 10.0
+            # Two confident semantic outliers leave only four of six inliers.
+            heatmaps[0, 4, 10, 10] = 10.0
+            heatmaps[0, 5, 15, 15] = 10.0
+            return heatmaps, torch.full((1, 16), 5.0)
+
+    images = torch.zeros(1, 3, 640, 640, dtype=torch.uint8)
+    points = torch.from_numpy(pixels.astype(np.float32))[None]
+    visibility = torch.zeros(1, 16)
+    visibility[0, :4] = 1.0
+    source_hw = torch.tensor([[source_height, source_width]], dtype=torch.int32)
+    metrics = evaluate(MixedSupportModel(), [(images, points, visibility, source_hw)],
+                       torch.device("cpu"), torch)
+    assert metrics["homography_publish_rate"] == 0.0
+
+
+def test_evaluate_reports_scoped_partial_homography_metrics():
+    torch = __import__("torch")
+    # This camera sees half-court A while the unobserved half approaches the
+    # horizon. The strict full-court gate must reject it, but the scoped gate
+    # can publish and evaluate against the same sparse human geometry.
+    H_inv = np.asarray([[40.0, 0.0, 320.0],
+                        [0.0, 30.0, 320.0],
+                        [0.04, 0.0, 1.0]], np.float64)
+    pixels = ck._project(H_inv, ck.WORLD_POINTS)
+    selected = [index for index, (_name, world) in enumerate(ck.KEYPOINT_SPECS)
+                if world[0] >= 0.0]
+    peak_index = np.rint(pixels / 2.0).astype(int)
+
+    class PartialModel:
+        def eval(self):
+            return self
+
+        def __call__(self, images):
+            heatmaps = torch.full((1, 16, 320, 320), -10.0)
+            for keypoint in selected:
+                x, y = peak_index[keypoint]
+                heatmaps[0, keypoint, y, x] = 10.0
+            return heatmaps, torch.full((1, 16), 5.0)
+
+    images = torch.zeros(1, 3, 640, 640, dtype=torch.uint8)
+    points = torch.from_numpy(pixels.astype(np.float32))[None]
+    visibility = torch.zeros(1, 16)
+    visibility[0, selected] = 1.0
+    source_hw = torch.tensor([[640, 640]], dtype=torch.int32)
+    metrics = evaluate(PartialModel(), [(images, points, visibility, source_hw)],
+                       torch.device("cpu"), torch)
+
+    assert metrics["homography_publish_rate"] == 0.0
+    assert metrics["partial_homography_publish_rate"] == 1.0
+    assert metrics["partial_homography_publish_accuracy"] == 1.0
+    assert metrics["partial_homography_corner_median_px"] < 1.0
+    assert metrics["partial_homography_scope_counts"]["half_court_A"] == 1
+    assert metrics["partial_homography_scope_counts"]["half_court_B"] == 0
 
 
 def test_evaluate_counts_keypoints_not_pixel_distances():

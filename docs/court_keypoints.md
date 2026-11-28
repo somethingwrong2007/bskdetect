@@ -35,8 +35,9 @@ train/valid/test = 626/112/112，分别来自 12/3/3 个视频，三个划分之
 原数据为 33 点 COCO Keypoint，许可证为 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
 源图经 Roboflow 直接 stretch 到 576×576，而运行时通常把 16:9 转播帧直接 resize 到
 640×640；训练因此加入独立 x/y 缩放增强来缓解域差，但这不等同于真实转播域验证。
-本项目的修改是：按几何对应关系选取并重排 16 个点，将越界点改为 visibility=0，
-并在训练时把 COCO visibility 0/1/2 归一为“缺失/存在”二分类。版权图像、派生数据和日志
+本项目的修改是：按几何对应关系选取并重排 16 个点，将越界点改为 visibility=0；
+原发布模型把标签归一为“缺失/存在”二分类，v2 对真实稀疏未标注点引入三态监督。
+版权图像、派生数据和日志
 不提交到仓库；本次最终 ResNet-18 checkpoint、ONNX 和 sidecar 通过 Git LFS 随 PR 发布。
 
 原数字标签到运行时标签的映射如下；映射由多帧单应对齐恢复，再用标准球场几何校验，
@@ -68,24 +69,35 @@ python -m bsk.train_court_keypoints regroup \
 
 # 3. 生成带精确投影标签的完整全场合成训练图；不使用 test
 python -m bsk.train_court_keypoints synthetic \
-  --count 1200 --split train --output data/derived/court_keypoints16_synthetic --seed 17
+  --count 1200 --split train --output data/derived/court_keypoints16_synthetic --seed 17 \
+  --composition full
 
 # 另生成不同随机种子的合成 valid，仅用于完整 16 点几何准确性验收
 python -m bsk.train_court_keypoints synthetic \
-  --count 300 --split valid --output data/derived/court_keypoints16_synthetic --seed 2026
+  --count 300 --split valid --output data/derived/court_keypoints16_synthetic --seed 2026 \
+  --composition full
 
 # 4. 预训练 ResNet-18 + 真实稀疏标签 + 合成全场监督
 #    验证集只用于选择最佳 checkpoint，test 不参与训练或选模型
+#    real-repeat=1 / unknown-label-weight=1.0 复现本轮发布的原始训练配置
 python -m bsk.train_court_keypoints train \
   --data data/derived/court_keypoints16_grouped \
   --synthetic-data data/derived/court_keypoints16_synthetic \
   --synthetic-valid data/derived/court_keypoints16_synthetic \
   --architecture resnet18 --pretrained \
   --output data/models/court_keypoints16_resnet.pt \
-  --epochs 40 --batch 8 --workers 4 --no-amp --device cuda
+  --epochs 40 --batch 8 --workers 4 --no-amp --device cuda \
+  --real-repeat 1 --unknown-label-weight 1.0
 
 # 训练每轮另存 court_keypoints16_resnet_last.pt；中断后可从最新权重热启动。
 # --output 始终保留验证集选择出的最佳权重，不会被较晚的差轮覆盖。
+
+训练标签使用三态监督：可见点为正例，合成/几何推导确认的出画点为负例，真实稀疏
+COCO 中未标注的点记为不确定。不确定点默认只承担 `0.1` 权重的弱负例，避免把
+“未标注”误当成“不存在”；`--unknown-label-weight 1.0` 可复现旧配置。合成训练支持
+`--composition mixed`，按全场、半场、局部特写和无球场负例混合生成；几何验收仍应
+使用 `--composition full` 的独立合成 valid。`--real-repeat` 控制真实帧在一轮中的
+重复采样次数，默认与合成数据混合时重复 2 次。
 
 # 5. 分别复验真实 valid 与独立合成 valid；确认几何与误检后才进行最终 test
 python -m bsk.train_court_keypoints evaluate \
@@ -123,6 +135,74 @@ python -m bsk.train_court_keypoints evaluate \
 训练日志仍不提交。本次不改变代码中的默认权重路径；使用发布模型时显式设置
 `BSK_COURT_KP_WEIGHTS=data/models/court_keypoints16_resnet.onnx`。
 
+### 本地优化候选 v2（未替换默认发布权重）
+
+本轮在本地生成 800 张 mixed 合成训练图（全场、半场、局部特写、无球场），使用 626 张真实
+训练帧各重复 2 次，并将真实稀疏未标注点作为 `0.1` 权重弱负例。候选从上一轮 smoke
+checkpoint 热启动，请求 12 轮、实际 7 轮后早停；真实 valid 与独立合成 valid 用于选模，
+真实 test 只做最终验收，不参与训练、选模或调参。
+
+语义单应发布新增 `min_inlier_ratio=0.75`：仍然允许 4 个一致点标定，但 6 个高置信语义点
+中只有 4 个内点时不再发布。该条件同时用于运行时与离线评估，不放宽 RANSAC、凸包、
+世界三角面积、留一法稳定性或全场投影合理性门禁。正是这条条件拦截了候选唯一的
+可评估错误单应（4/6 内点，发布分 0.639）。若语义 H 因内点支撑不足被拒，会继续尝试
+当前帧的经典边线、语义+边线融合和无标签边线兜底，不会提前结束标定。
+
+| 真实 valid（112 张） | 原发布模型 | v2 候选 |
+| --- | ---: | ---: |
+| PCK@10 | 89.64% | 90.88% |
+| gated PCK@10 | 86.09% | 88.72% |
+| presence recall | 93.35% | 94.90% |
+| 可见点平均 confidence | 75.22% | 76.86% |
+| 缺失点误检率 | 0.349% | 0.349% |
+| 单应发布 / 准确发布 | 0 / 0 | 0 / 0 |
+
+独立合成 valid 上，v2 的 PCK@10 为 99.47%（原模型 99.81%），单应准确率保持 84.67%，
+错误发布率为 0。真实 test 的定位与 presence 有所提升，但缺失点误检率出现回退：
+
+| 真实 test（112 张） | 原发布模型 | v2 候选 |
+| --- | ---: | ---: |
+| PCK@10 | 66.83% | 70.16% |
+| gated PCK@10 | 46.67% | 52.06% |
+| presence recall | 52.86% | 61.59% |
+| 可见点平均 confidence | 39.30% | 45.84% |
+| 缺失点误检率 | 0.258% | 0.861% |
+| 单应发布 / 准确发布 | 0 / 0 | 0 / 0 |
+
+因此 v2 目前只作为本地候选保留，不替换默认发布模型：它改善了真实域定位、presence 和
+valid 误检，但没有实现准确真实单应发布，且 test 误检回退，不能宣称整体优于基线。后续
+需要补充全场真实转播标签或几何难负例，再重新做 valid 选模与独立 test 验收。
+
+| 本地候选文件 | 用途 | 大小 | SHA256 |
+| --- | --- | ---: | --- |
+| `data/models/court_keypoints16_resnet_v2.pt` | 选定 checkpoint、valid/test 元数据 | 约 54.58 MiB | `5e871e1b0d41cec9a6c09749bb2f2c19c69622362010911e9c728e4f9d24e472` |
+| `data/models/court_keypoints16_resnet_v2.onnx` | 与运行时兼容的 ONNX 候选 | 约 54.50 MiB | `a7172c3862ef3b89532bb48d247687960037b4f394692fdf92bff019b253dc5b` |
+| `data/models/court_keypoints16_resnet_v2.json` | 标签、训练配置、门禁和验收 sidecar | 约 5.04 KiB | `0b2368cff052bb129fb3039029b9e3bacdda4226e04fecdd07f685f6ee35b100` |
+
+v2 的 PyTorch/ONNX 非零探针坐标最大误差为 `0.000061px`，confidence 最大误差为
+`4.25e-10`；独立 `.venv-court-gpu` 已确认 `CUDAExecutionProvider` 实际启用，动态 batch
+输出 `(2,16,3)` 且全部有限。上述候选文件均在忽略目录，本轮未提交或推送。
+
+### 半场作用域真实 valid 诊断
+
+半场路径首次接入后，用真实 valid 对比了全场拒绝后的局部发布。历史中位数 leave-one-out
+门禁会掩盖少数灾难性四点子集，因此虽然局部重投影误差只有 0.6～0.9px，发布结果仍大量错误：
+
+| 真实 valid（112 张） | 原发布模型 | v2 候选 |
+| --- | ---: | ---: |
+| 半场发布数 | 29 | 37 |
+| 可评估半场发布数 | 23 | 28 |
+| 准确半场发布数 | 0 | 1 |
+| 可评估错误发布率 | 100% | 96.43% |
+| 局部四角误差中位数 | 37.17px | 37.31px |
+| 局部四角误差 p90 | 1315.04px | 1273.61px |
+
+这组结果说明问题不只是“点数至少 5”：16 点模型可能把重复结构语义误配成一组几何自洽但位置错误的点。
+因此半场路径已改为严格 leave-one-out，任意留出子集失败即拒绝；严格门禁下原模型和 v2
+在真实 valid 上的半场发布均为 0，避免把错误半场矩阵送入 court map。精确合成半场回归仍可通过。
+当前不能宣称 16 点模型已解决真实半场标定；下一步需要更多结构点的模型（例如 33 点）、边线支撑
+或跨帧一致性验证，再重新做 valid 选模。
+
 保留约 0.570M 参数的轻量 UNet 用于兼容旧 checkpoint 和消融；新训练默认使用
 ImageNet 预训练 ResNet-18 编码器和多尺度解码器（约 14.284M 参数）。两种模型均为
 640×640 RGB 输入、320×320 的 16 通道 heatmap 和 16 维 presence logits。导出图在
@@ -143,16 +223,48 @@ AMP 需另行验证。
 验收同时报告 640×640 模型输入尺度下的原始 PCK@5/10/20、`confidence >= 0.35` 的
 gated PCK、presence recall 和缺失点误检率。`homography_publish_rate` 会把坐标按
 运行时方式折算回原图，调用同款 `_solve_labeled`，并共用“内点占比 × 平均置信度”的
-发布门限；只有求解成功且发布置信度达到 `0.55` 时计数。求解前要求像素凸包和世界三角面积
+发布门限；语义求解还要求内点数至少 4 且内点比例至少 75%，只有求解成功、发布置信度
+达到 `0.55` 且支撑一致时才计数。求解前要求像素凸包和世界三角面积
 支撑；五点及以上还会做 leave-one-out 稳定性检查。`homography_publish_rate` 与
 `homography_publish_accuracy` 分开报告：后者把预测矩阵投影到全部 16 个 FIBA 点，与稀疏
 人工标签拟合的参考矩阵比较，要求 16 点误差中位数不超过 20px、p90 不超过 35px。
 `homography_accurate_rate` 以全部验收图片为分母，避免只发布一张正确矩阵就得到虚假高分。
 `homography_false_publish_rate` 只以“能用人工标签拟合参考 H”的图片为分母；参考 H 不足的
 已发布结果记为不可评估，不冒充错误发布；`homography_evaluated_accuracy` 则只统计这些可评估
-参考。checkpoint 选择同时使用真实验证 gated PCK@10、独立合成 valid 的 gated PCK@10 与全图
-单应准确率，并惩罚错误发布和缺失点误检；真实 test 始终不参与训练、选模型或调参。
+参考。真实稀疏 COCO 的未标注点并不等于确认缺失，因此真实 `absent_fpr` 是保守代理指标，
+不能与合成集的确定性负例误检率直接等同；训练侧通过三态监督避免把这类点当作硬负例。
+checkpoint 选择同时使用真实验证 gated PCK@10、presence recall、真实全场
+单应准确率、独立合成 valid 的 gated PCK@10 与全图单应准确率，并惩罚错误发布和
+缺失点误检；真实 test 始终不参与训练、选模型或调参。
 原始 PCK 仍作为定位质量指标，但不单独代表在线标定成功率。
+
+## 半场作用域标定
+
+全场 16 点模型在转播半场视角中经常只能看到 4～6 个结构点。四点虽然可以确定一个
+单应，却没有 leave-one-out 冗余；继续用全场四角做稳定性和合理性检查，会把未观察的
+另一半球场外推到很远，导致所有半场结果被拒绝。因此语义检测在严格全场求解失败后，
+会依次尝试 `half_court_A`（`x ∈ [0, 14]`）和 `half_court_B`（`x ∈ [-14, 0]`）：
+
+- 全场发布门禁保持不变，不降低 RANSAC、内点比例、发布置信度、留一法稳定性或全场
+  合理性要求。
+- 半场只接收落在对应世界 ROI 内的标签点，且至少需要 5 个内点；第 5 点用于保留
+  四点拟合子集的 leave-one-out 冗余。四点加离群点不能发布。
+- 半场留一法稳定性只在对应半场 ROI 的四角上测量，合理性也只检查该 ROI 的投影面积、
+  图像交集、跨度、凸度和地平线距离，不再用未观察的另一半惩罚结果。半场使用严格
+  leave-one-out：任意一个点被留出后，只要留出误差超过 21px 或 ROI 角点漂移超过 35px
+  就拒绝发布；全场仍保留历史中位数门禁。这样不会用中位数掩盖某一个灾难性的四点子集。
+- `CourtKeypointResult.to_dict()`、`Calibration` 动态元数据会携带 `scope` / `world_roi`；
+  模型 sidecar 另记录半场门禁参数。`full_court` 保持原契约；`half_court_A` / `half_court_B`
+  只在其 ROI 加少量边界容差内可信。旧 `Calibration.save()` 不序列化动态属性；当前实时
+  链路不持久化该对象，未来若增加落盘必须显式保存这两个字段，不能按全场重新解释。
+- 实时 court map、球员世界坐标过滤、3D ground 过滤、状态外推和运动检测 ROI 掩码都消费
+  当前 `world_roi`，不会把半场标定当成全场坐标继续发布到画面外。
+- 经典边线兜底仍只输出全场标定；语义模型不可用或半场内点不足时，沿用原有降级链路。
+
+离线 `evaluate` 同时保留全场指标，并新增 `partial_homography_*`：发布率、可评估率、
+发布准确率、错误发布率、局部 ROI 四角误差中位数/p90，以及 A/B 半场发布计数。
+局部准确判定为 ROI 四角误差中位数不超过 10px、p90 不超过 20px。全场与半场结果互斥，
+避免把“有单应输出”误报为“全场标定成功”。
 
 ## 启用
 
@@ -461,9 +573,9 @@ RTX 5060 Laptop、无并发训练时，新模型同步 `session.run` 中位数/p
 
 真实 valid 上按源视频分组、严格因果顺序运行 model-only tracker：新旧模型均为 112 帧、0 个有效 H、
 108 次推理。分组样本混合了多个短片且大量相邻抽帧内容不连续，共识别 105 次硬切，因此这不是
-连续转播视频的轨迹级验收。运行时另修复了一个链路缺陷：模型给出足够数量检测点但单应求解失败时，
-现在仍会尝试经典边线、语义+边线融合和无标签边线兜底，不再提前返回 `low_confidence`；所有路径
-保持因果，不读取未来帧。
+连续转播视频的轨迹级验收。运行时另修复了一个链路缺陷：模型给出足够数量检测点但单应求解失败，
+或语义 H 的内点支撑不足时，现在仍会尝试经典边线、语义+边线融合和无标签边线兜底，
+不再提前返回 `low_confidence`；所有路径保持因果，不读取未来帧。
 
 仓库回归结果为 `138 passed, 2 deselected`。两个排除项仍是既有问题：`test_ten_player_detection`
 缺少 `video_path` fixture，`test_quick_wins.py::test_ransac_tuning` 未导入 `cv2`。新增/强化回归覆盖

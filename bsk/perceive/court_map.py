@@ -15,6 +15,11 @@ from typing import Iterable
 import numpy as np
 
 from bsk import court, schema
+from bsk.perceive.court_partial import (
+    calibration_plausible,
+    calibration_scope,
+    calibration_world_roi,
+)
 
 
 COCO_LEFT_ANKLE = 15
@@ -154,6 +159,8 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
         H_inv = np.asarray(cal.H_inv, dtype=np.float64)
         model = str(getattr(cal, "court_model", "FIBA"))
         court_obj = court.COURTS.get(model, court.FIBA)
+        scope = calibration_scope(cal)
+        world_roi = calibration_world_roi(cal, court_obj)
         timestamp = float(cal.timestamp)
         reproj = float(cal.reproj_error_px)
         keypoints = int(cal.keypoints_used)
@@ -161,7 +168,8 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
     except Exception as exc:
         st.update(reason="calib_invalid", detail=f"{type(exc).__name__}: {exc}")
         return st, None, None
-    st.update(court_model=model, reproj_px=round(reproj, 3), age_s=round(age, 3))
+    st.update(court_model=model, scope=scope, world_roi=world_roi.tolist(),
+              reproj_px=round(reproj, 3), age_s=round(age, 3))
     if H.shape != (3, 3) or H_inv.shape != (3, 3):
         st["reason"] = "h_invalid"
         return st, None, None
@@ -191,12 +199,9 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
     if not np.isfinite(cond) or cond > 1e6:
         st["reason"] = "h_degenerate"
         return st, None, None
-    # H_inv 必须真是当前 H 的逆；允许单应任意非零缩放。
-    corners = np.array([[-court_obj.half_length, -court_obj.half_width],
-                        [court_obj.half_length, -court_obj.half_width],
-                        [court_obj.half_length, court_obj.half_width],
-                        [-court_obj.half_length, court_obj.half_width],
-                        [0.0, 0.0]], dtype=np.float64)
+    # H_inv 必须真是当前 H 的逆；允许单应任意非零缩放。半场标定只在
+    # 对应世界 ROI 上检查往返一致性，不投影未受约束的另一半场。
+    corners = np.vstack([world_roi, world_roi.mean(axis=0, keepdims=True)])
     scale = float(np.sum(computed_inv * H_inv) / max(np.sum(H_inv * H_inv), 1e-30))
     inv_error = float(np.linalg.norm(computed_inv - scale * H_inv) /
                       max(np.linalg.norm(scale * H_inv), 1e-12))
@@ -216,18 +221,19 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
         h, w = int(image_shape[0]), int(image_shape[1])
         if not trusted_calibration:
             try:
-                if hasattr(cal, "is_plausible") and not bool(cal.is_plausible(w, h)):
+                if not calibration_plausible(cal, w, h):
                     st["reason"] = "implausible"
                     return st, None, None
             except Exception:
                 st["reason"] = "implausible"
                 return st, None, None
-        x, y = projected[:, 0], projected[:, 1]
-        area = 0.5 * abs(float(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
-        if (area < 0.03 * w * h or x.max() - x.min() < 0.2 * w or
-                y.max() - y.min() < 0.06 * h):
-            st["reason"] = "court_projection_invalid"
-            return st, None, None
+        if scope == "full_court":
+            x, y = projected[:, 0], projected[:, 1]
+            area = 0.5 * abs(float(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
+            if (area < 0.03 * w * h or x.max() - x.min() < 0.2 * w or
+                    y.max() - y.min() < 0.06 * h):
+                st["reason"] = "court_projection_invalid"
+                return st, None, None
     st.update(ok=True, calib_ok=True, reason="ok")
     return st, H, court_obj
 
@@ -260,22 +266,34 @@ class CourtMapState:
         self._H_ref = None
         self._shape_ref = None
 
-    def _reset_for_camera_change(self, H: np.ndarray, shape) -> bool:
+    def _reset_for_camera_change(self, H: np.ndarray, shape,
+                                 world_roi: np.ndarray | None = None) -> bool:
         normalized = H / np.linalg.norm(H)
         changed = self._shape_ref is not None and shape != self._shape_ref
         if self._H_ref is not None and not changed and not np.allclose(normalized, self._H_ref, atol=1e-7):
-            # 标定轻微抖动不清状态；球场角点世界坐标明显变化才视为切机位。
+            # 标定轻微抖动不清状态；只比较当前作用域内的世界坐标，避免半场 H
+            # 在未受约束的另一半场上发生巨大外推时误判为机位切换。
             try:
                 old_inv = np.linalg.inv(self._H_ref)
-                pts = np.array([[-14, -7.5], [14, -7.5], [14, 7.5], [-14, 7.5], [0, 0]], float)
-                old_list = [pixel_to_court(self._H_ref, *_project(old_inv, *p)) for p in pts]
-                new_list = [pixel_to_court(H, *_project(old_inv, *p)) for p in pts]
-                if any(p is None for p in old_list + new_list):
+                roi = (np.asarray(world_roi, dtype=np.float64)
+                       if world_roi is not None else
+                       np.asarray([[-court.FIBA.half_length, -court.FIBA.half_width],
+                                   [court.FIBA.half_length, -court.FIBA.half_width],
+                                   [court.FIBA.half_length, court.FIBA.half_width],
+                                   [-court.FIBA.half_length, court.FIBA.half_width]], float))
+                pts = np.vstack([roi, roi.mean(axis=0, keepdims=True)])
+                old_pixels = [_project(old_inv, *p) for p in pts]
+                if any(p is None for p in old_pixels):
                     changed = True
                 else:
-                    old, new = np.asarray(old_list), np.asarray(new_list)
-                    drift = float(np.sqrt(np.mean(np.sum((old - new) ** 2, axis=1))))
-                    changed = not np.isfinite(drift) or drift > 0.4
+                    old_list = [pixel_to_court(self._H_ref, *p) for p in old_pixels]
+                    new_list = [pixel_to_court(H, *p) for p in old_pixels]
+                    if any(p is None for p in old_list + new_list):
+                        changed = True
+                    else:
+                        old, new = np.asarray(old_list), np.asarray(new_list)
+                        drift = float(np.sqrt(np.mean(np.sum((old - new) ** 2, axis=1))))
+                        changed = not np.isfinite(drift) or drift > 0.4
             except np.linalg.LinAlgError:
                 changed = True
         self._H_ref = normalized
@@ -311,9 +329,14 @@ class CourtMapState:
         if self.tracks and frame < max(track.frame for track in self.tracks.values()):
             self.reset()
         shape = tuple(int(v) for v in image_shape) if image_shape is not None else None
-        self._reset_for_camera_change(H, shape)
+        self._reset_for_camera_change(H, shape, gate.get("world_roi"))
         kpts_by_id = {p.track_id: p for p in poses}
         half_l, half_w = court_obj.half_length, court_obj.half_width
+        world_roi = np.asarray(gate.get("world_roi",
+                                       [[-half_l, -half_w], [half_l, -half_w],
+                                        [half_l, half_w], [-half_l, half_w]]), np.float64)
+        x_min, x_max = float(world_roi[:, 0].min()), float(world_roi[:, 0].max())
+        y_min, y_max = float(world_roi[:, 1].min()), float(world_roi[:, 1].max())
         reasons: dict[str, int] = {}
         audits: list[dict] = []
         seen: set[int] = set()
@@ -353,8 +376,10 @@ class CourtMapState:
                             measurement = None
                             measurement_reason = "projection_degenerate"
                             reasons["projection_degenerate"] = reasons.get("projection_degenerate", 0) + 1
-                        elif (abs(measurement[0]) > half_l + margin_m or
-                              abs(measurement[1]) > half_w + margin_m):
+                        elif (measurement[0] < x_min - margin_m or
+                              measurement[0] > x_max + margin_m or
+                              measurement[1] < y_min - margin_m or
+                              measurement[1] > y_max + margin_m):
                             measurement = None
                             measurement_reason = "outside_court"
                             reasons["outside_court"] = reasons.get("outside_court", 0) + 1
@@ -386,8 +411,8 @@ class CourtMapState:
                 P = F @ state.covariance @ F.T + Q
                 prior = F @ np.array([state.x, state.y, state.vx, state.vy])
                 if (math.hypot(float(prior[2]), float(prior[3])) <= MAX_SPEED_M_S and
-                        abs(float(prior[0])) <= half_l + margin_m and
-                        abs(float(prior[1])) <= half_w + margin_m):
+                        x_min - margin_m <= float(prior[0]) <= x_max + margin_m and
+                        y_min - margin_m <= float(prior[1]) <= y_max + margin_m):
                     predicted_xy = (float(prior[0]), float(prior[1]))
                 state.x, state.y, state.vx, state.vy = map(float, prior)
                 state.covariance = P
@@ -448,7 +473,8 @@ class CourtMapState:
                 continue
 
             x, y = state.x, state.y
-            if abs(x) > half_l + margin_m or abs(y) > half_w + margin_m:
+            if (x < x_min - margin_m or x > x_max + margin_m or
+                    y < y_min - margin_m or y > y_max + margin_m):
                 self.tracks.pop(tid, None)
                 obj.x = obj.y = None
                 rejected_n += 1
@@ -528,6 +554,11 @@ def filter_confident_off_court(objects: list[schema.Tracked], status: dict,
         return list(objects), []
     court_obj = court.COURTS.get(court_model, court.FIBA)
     half_l, half_w = court_obj.half_length, court_obj.half_width
+    roi = np.asarray(status.get("world_roi",
+                                [[-half_l, -half_w], [half_l, -half_w],
+                                 [half_l, half_w], [-half_l, half_w]]), np.float64)
+    x_min, x_max = float(roi[:, 0].min()), float(roi[:, 0].max())
+    y_min, y_max = float(roi[:, 1].min()), float(roi[:, 1].max())
     audits = {int(a["track_id"]): a for a in status.get("tracks", [])}
     kept: list[schema.Tracked] = []
     dropped: list[schema.Tracked] = []
@@ -541,7 +572,10 @@ def filter_confident_off_court(objects: list[schema.Tracked], status: dict,
             continue
         x, y = obj.x, obj.y
         if x is not None and y is not None:
-            outside = abs(float(x)) > half_l + margin_x_m or abs(float(y)) > half_w + margin_y_m
+            outside = (float(x) < x_min - margin_x_m or
+                       float(x) > x_max + margin_x_m or
+                       float(y) < y_min - margin_y_m or
+                       float(y) > y_max + margin_y_m)
             if outside and audit.get("observed"):
                 dropped.append(obj)
                 continue
