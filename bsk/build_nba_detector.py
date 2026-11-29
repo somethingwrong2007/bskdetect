@@ -28,6 +28,12 @@ SOURCES = (
      "square_to_16x9": True, "mapping": {0: 0}},
     {"name": "nba_v2_mixed", "src": Path("data/external/nba_v2_mixed"),
      "square_to_16x9": False, "mapping": {0: 0, 2: 3}},
+    {"name": "nba_players_betatracker", "src": Path("data/external/nba_players_betatracker"),
+     "square_to_16x9": False, "mapping": {0: 3, 1: 8}},
+    {"name": "nba_players_tirocinio", "src": Path("data/external/nba_players_tirocinio"),
+     "square_to_16x9": False, "mapping": {0: 3, 1: 3}},
+    {"name": "fiba_3x3_u23_v2", "src": Path("data/external/fiba_3x3_u23_v2"),
+     "square_to_16x9": False, "mapping": {0: 0, 1: 3, 2: 8}},
 )
 SPLITS = ("train", "valid", "test")
 

@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageCms, ImageDraw
 
+from bsk.calib_keypoint import KEYPOINT_NAMES
 from bsk.calib_seg_real import sample_camera, world_to_image_homography
 from bsk.court import COURTS, Court, all_court_keypoints
 from bsk.court_3d import Court3DRenderer, CourtMesh3D
@@ -57,10 +58,8 @@ def line_primitives(court: Court) -> list[dict]:
         ])},
         {"id": "center_circle", "class_id": 5, "world_xy": _arc(0, 0, court.center_circle_center_radius, 0, 2 * math.pi, 128)},
     ]
-    keypoints = {
-        "mid_left": (0.0, -hw - edge), "mid_right": (0.0, hw + edge),
-        "center": (0.0, 0.0),
-    }
+    canonical = {kp.name: kp.pos for kp in all_court_keypoints(court)}
+    keypoints = {name: canonical[name] for name in KEYPOINT_NAMES}
     for side, sign in (("A", 1.0), ("B", -1.0)):
         bl = sign * hl
         rim_x, _ = court.rim_pos(side)
@@ -100,16 +99,6 @@ def line_primitives(court: Court) -> list[dict]:
         else:
             primitives.append({"id": f"{side}_ft_circle", "class_id": 3,
                                "world_xy": _arc(ft_x, 0, ft_radius, 0, 2 * math.pi, 128)})
-        keypoints.update({
-            f"{side}_baseline_left": (bl, -hw - edge),
-            f"{side}_baseline_right": (bl, hw + edge),
-            f"{side}_three_left": (bl, -corner_y),
-            f"{side}_three_right": (bl, corner_y),
-            f"{side}_ft_left": (ft_x, -lane),
-            f"{side}_ft_right": (ft_x, lane),
-            f"{side}_restricted_left": (rim_x, -restricted),
-            f"{side}_restricted_right": (rim_x, restricted),
-        })
     return primitives, keypoints
 
 
@@ -152,7 +141,9 @@ def geometry_truth(court: Court, homography: np.ndarray, label: np.ndarray) -> d
         x, y = pixel[0]
         xi, yi = int(round(x)), int(round(y))
         inside = bool(valid[0] and 0 <= xi < w and 0 <= yi < h)
-        visible = inside and any(distances[cid][yi, xi] <= 3.0 for cid in range(1, 6))
+        # 篮筐不落在白线掩码上，用入画近似可见性；被人物彻底遮挡的情况交给模型从 RGB 学习
+        visible = inside if name.endswith("_rim") else \
+            inside and any(distances[cid][yi, xi] <= 3.0 for cid in range(1, 6))
         keypoints.append({"name": name, "world_xy": list(world), "pixel_xy": pixel[0].round(4).tolist(),
                           "in_frame": inside, "visible": visible})
     classes = sorted({p["class_id"] for p in output if p["visible_fraction"] > 0.02})

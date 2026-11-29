@@ -18,7 +18,10 @@ def train(data: Path = DEFAULT_DATA, output: Path = DEFAULT_OUTPUT,
           epochs: int = 30, batch_size: int = 8, resolution: int = 512,
           device: str = "cuda", workers: int = 2,
           pretrain_weights: str | Path = DEFAULT_PRETRAIN,
-          resume: Path | None = None) -> dict:
+          resume: Path | None = None, lr: float | None = None,
+          lr_encoder: float | None = None, early_stopping: int = 0,
+          model_name: str = "rfdetr_small_pro_10class",
+          head_rows: tuple[int, ...] | None = None) -> dict:
     from rfdetr import RFDETRSmall
 
     metadata = yaml.safe_load((data / "data.yaml").read_text(encoding="utf-8")) or {}
@@ -38,7 +41,7 @@ def train(data: Path = DEFAULT_DATA, output: Path = DEFAULT_OUTPUT,
         "source": "Roboflow NBA 10-class + FIBA U18 + NBA ball datasets (CC BY 4.0/MIT)",
         "architecture": "RF-DETR-S (Apache-2.0)",
     }
-    model.train(
+    train_kwargs = dict(
         dataset_dir=str(data.resolve()),
         output_dir=str(output.resolve()),
         epochs=epochs,
@@ -52,6 +55,41 @@ def train(data: Path = DEFAULT_DATA, output: Path = DEFAULT_OUTPUT,
         seed=0,
         resume=str(resume.resolve()) if resume else None,
     )
+    if lr is not None:
+        train_kwargs["lr"] = lr
+    if lr_encoder is not None:
+        train_kwargs["lr_encoder"] = lr_encoder
+    if early_stopping:
+        train_kwargs["early_stopping"] = True
+        train_kwargs["early_stopping_patience"] = int(early_stopping)
+    if head_rows:
+        train_kwargs["weight_decay"] = 0.0
+    if head_rows:
+        import torch
+        from rfdetr.training import RFDETRDataModule, RFDETRModelModule, build_trainer
+
+        config_kwargs = dict(train_kwargs)
+        config_kwargs.pop("device", None)
+        config_kwargs.pop("resolution", None)
+        config = model.get_train_config(**config_kwargs)
+        module = RFDETRModelModule(model.model_config, config)
+        for parameter in module.model.parameters():
+            parameter.requires_grad_(False)
+        head = module.model.class_embed
+        head.weight.requires_grad_(True)
+        head.bias.requires_grad_(True)
+        row_mask = torch.zeros(head.bias.numel(), dtype=head.weight.dtype)
+        row_mask[list(head_rows)] = 1.0
+        head.weight.register_hook(lambda grad: grad * row_mask.to(grad.device)[:, None])
+        head.bias.register_hook(lambda grad: grad * row_mask.to(grad.device))
+        datamodule = RFDETRDataModule(model.model_config, config)
+        trainer = build_trainer(config, model.model_config,
+                                accelerator="gpu" if str(device).startswith("cuda") else "cpu",
+                                devices=1 if str(device).startswith("cuda") else None)
+        trainer.fit(module, datamodule)
+        model.model.model = module.model
+    else:
+        model.train(**train_kwargs)
     best = output / "checkpoint_best_total.pth"
     if not best.exists():
         candidates = sorted(output.glob("checkpoint_best_*.pth"))
@@ -63,11 +101,11 @@ def train(data: Path = DEFAULT_DATA, output: Path = DEFAULT_OUTPUT,
                              batch_size=1, dynamic_batch=False, fp16=False, notes=notes)
     model_dir = Path("data/models")
     model_dir.mkdir(parents=True, exist_ok=True)
-    copied = model_dir / "rfdetr_small_pro_10class.pth"
+    copied = model_dir / f"{model_name}.pth"
     shutil.copy2(best, copied)
-    onnx_copy = model_dir / "rfdetr_small_pro_10class.onnx"
+    onnx_copy = model_dir / f"{model_name}.onnx"
     shutil.copy2(onnx, onnx_copy)
-    (model_dir / "rfdetr_small_pro_10class.json").write_text(json.dumps({
+    (model_dir / f"{model_name}.json").write_text(json.dumps({
         "input_size": resolution,
         "class_names": names,
         "label_offset": 0,
@@ -83,6 +121,8 @@ def train(data: Path = DEFAULT_DATA, output: Path = DEFAULT_OUTPUT,
         "epochs": epochs, "batch_size": batch_size,
         "resolution": resolution, "classes": names,
         "resume": str(resume.resolve()) if resume else None,
+        "lr": lr, "lr_encoder": lr_encoder, "model_name": model_name,
+        "head_rows": list(head_rows) if head_rows else None,
     }
     (output / "train_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -100,10 +140,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--pretrain-weights", type=Path, default=DEFAULT_PRETRAIN)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--lr-encoder", type=float, default=None)
+    parser.add_argument("--early-stopping", type=int, default=0,
+                        help="早停耐心轮数，0 表示关闭")
+    parser.add_argument("--model-name", default="rfdetr_small_pro_10class")
+    parser.add_argument("--head-rows", nargs="+", type=int, default=None,
+                        help="只训练分类头指定类别行，其余权重保持冻结")
     args = parser.parse_args(argv)
     print(json.dumps(train(args.data, args.output, args.epochs, args.batch_size,
                            args.resolution, args.device, args.workers,
-                           args.pretrain_weights, args.resume), ensure_ascii=False, indent=2))
+                           args.pretrain_weights, args.resume, args.lr,
+                           args.lr_encoder, args.early_stopping,
+                           args.model_name, tuple(args.head_rows) if args.head_rows else None),
+                          ensure_ascii=False, indent=2))
     return 0
 
 

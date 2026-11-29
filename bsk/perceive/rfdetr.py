@@ -12,10 +12,12 @@ import cv2
 import numpy as np
 
 _PRO_WEIGHTS = Path("data/models/rfdetr_small_pro_10class.onnx")
+_V2_WEIGHTS = Path("data/models/rfdetr_small_pro_10class_v8.onnx")
 _LEGACY_WEIGHTS = Path("data/models/rfdetr_small_nba_10class.onnx")
 _ENV_WEIGHTS = os.environ.get("BSK_RFDETR_WEIGHTS", "").strip()
 DEFAULT_WEIGHTS = (Path(_ENV_WEIGHTS) if _ENV_WEIGHTS
-                   else (_PRO_WEIGHTS if _PRO_WEIGHTS.exists() else _LEGACY_WEIGHTS))
+                   else (_V2_WEIGHTS if _V2_WEIGHTS.exists()
+                         else (_PRO_WEIGHTS if _PRO_WEIGHTS.exists() else _LEGACY_WEIGHTS)))
 
 
 @dataclass(frozen=True)

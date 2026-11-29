@@ -23,11 +23,11 @@ from pydantic import BaseModel
 from bsk import analyze, calibrate, court, ingest, render, schema
 from bsk.auto_calibrate import auto_calibrate as _auto_calibrate
 from bsk.perceive import shots as shotmod
-from bsk.realtime_calibrate import calibrate_frame
 from bsk.server_rt import (analyze_frame_realtime, render_frame_realtime,
                            get_cached, ensure_3d, frame_3d_payload,
                            engine_info, profile_allows_3d, rt_profile,
-                           RealtimeCache, start_model_warmup, get_jersey_info)
+                           RealtimeCache, start_model_warmup, get_jersey_info,
+                           _get_calib_tracker)
 from bsk.store import Library
 
 lib = Library()
@@ -297,7 +297,7 @@ def _overlay(vid: str, n: int, pts_us: int, rgb, table, spec: "render.Layers", p
     motion = _motion_mask(rgb, prev) if spec.motion else None
 
     # 实时增量标定：每帧都更新 H 矩阵
-    cal = calibrate_frame(vid, rgb)
+    cal = _get_calib_tracker(vid).update(n, rgb)
     H_inv = np.array(cal.H_inv) if cal else None
     court_obj = court.COURTS.get(cal.court_model, court.FIBA) if cal else None
 
@@ -316,7 +316,8 @@ def _overlay(vid: str, n: int, pts_us: int, rgb, table, spec: "render.Layers", p
     # 按球场范围剔除观众/替补席（标定是实时的，多边形随摄像机运动更新）
     court_poly = None
     if cal is not None:
-        court_poly = court.project_court_polygon(np.array(cal.H_inv, dtype=np.float64), court_obj)
+        court_poly = court.project_court_polygon(np.array(cal.H_inv, dtype=np.float64), court_obj,
+                                                 getattr(cal, "court_mode", "full"))
     objects, poses, segments = _filter_by_court(
         objects, poses, segments, court_poly, margin=max(24.0, rgb.shape[1] * 0.025)
     )
@@ -350,6 +351,7 @@ def _overlay(vid: str, n: int, pts_us: int, rgb, table, spec: "render.Layers", p
         notes=notes,
         calib_H_inv=H_inv,
         court_model=court_obj,
+        court_mode=getattr(cal, "court_mode", "full"),
     )
 
 
@@ -363,7 +365,7 @@ def frame_jpg(
     realtime: int = Query(0, ge=0, le=1),
     ball: int = Query(1, ge=0, le=1),
     quality: str = Query("accurate", regex="^(fast|accurate)$"),
-    court_model: str = Query("FIBA", regex="^(FIBA|NBA|3x3)$"),
+    court_model: str = Query("", regex="^(|FIBA|NBA|3x3)$"),
     enable_3d: int = Query(0, ge=0, le=1),
 ) -> Response:
     v = lib.get(vid)
@@ -633,7 +635,7 @@ def rt_frame_jpg(
     q: int = Query(72, ge=40, le=95),
     ball: int = Query(1, ge=0, le=1),
     quality: str = Query("accurate", regex="^(fast|accurate)$"),
-    court_model: str = Query("FIBA", regex="^(FIBA|NBA|3x3)$"),
+    court_model: str = Query("", regex="^(|FIBA|NBA|3x3)$"),
     enable_3d: int = Query(0, ge=0, le=1),
 ) -> Response:
     """实时播放帧：播到哪算到哪（顺序解码 + 按需分析 + 渲染）。
@@ -655,9 +657,10 @@ def rt_frame_jpg(
         if key in _imgs:
             _imgs.move_to_end(key)
             buf = _imgs[key]
+            height = max(1, int(round(width * v.height / max(v.width, 1))))
             return Response(buf, media_type="image/jpeg",
                             headers={"Cache-Control": "no-store",
-                                     **_rt_meta_header(vid, n, quality, (got[1].shape[0], got[1].shape[1]))})
+                                     **_rt_meta_header(vid, n, quality, (height, width))})
 
     player = _RealtimePlayer.get(vid, width)
     got = player.frame(n)

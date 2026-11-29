@@ -183,9 +183,10 @@ def _project(H: np.ndarray, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return uv, ok & np.all(np.isfinite(uv), axis=1)
 
 
-def _world_rect(court: Court) -> np.ndarray:
+def _world_rect(court: Court, court_mode: str = "full") -> np.ndarray:
     hl, hw = court.half_length, court.half_width
-    return np.array([[-hl, -hw], [hl, -hw], [hl, hw], [-hl, hw]], dtype=np.float64)
+    x0, x1 = (0.0, hl) if court_mode == "half" else (-hl, hl)
+    return np.array([[x0, -hw], [x1, -hw], [x1, hw], [x0, hw]], dtype=np.float64)
 
 
 def _orient_homography(H: np.ndarray, court: Court,
@@ -1287,12 +1288,14 @@ class CalibrationTracker:
     # ── 拟合结果落到时序状态 ──────────────────────────────
     def _project_corners(self, cal: Calibration) -> np.ndarray:
         court = COURTS.get(cal.court_model, FIBA)
-        quad, _ok = _project(np.array(cal.H_inv, dtype=np.float64), _world_rect(court))
+        quad, _ok = _project(np.array(cal.H_inv, dtype=np.float64),
+                             _world_rect(court, cal.court_mode))
         return quad
 
-    def _build(self, corners: np.ndarray, court_model: str, err: float) -> Optional[Calibration]:
+    def _build(self, corners: np.ndarray, court_model: str, err: float,
+               court_mode: str = "full") -> Optional[Calibration]:
         court = COURTS.get(court_model, FIBA)
-        Hinv, _ = cv2.findHomography(_world_rect(court), corners, 0)
+        Hinv, _ = cv2.findHomography(_world_rect(court, court_mode), corners, 0)
         if Hinv is None:
             return None
         try:
@@ -1300,7 +1303,8 @@ class CalibrationTracker:
         except np.linalg.LinAlgError:
             return None
         return Calibration(H=H.tolist(), H_inv=Hinv.tolist(), reproj_error_px=float(err),
-                           keypoints_used=4, court_model=court_model, timestamp=time.time())
+                           keypoints_used=4, court_model=court_model, court_mode=court_mode,
+                           timestamp=time.time())
 
     def _apply(self, cal: Optional[Calibration], shape: tuple[int, int], now: float) -> None:
         st = self.stats
@@ -1335,8 +1339,9 @@ class CalibrationTracker:
             self._hist.append(corners)
             if len(self._hist) > self.window:
                 self._hist.popleft()
-            built = self._build(ema, cal.court_model, st.last_score)
+            built = self._build(ema, cal.court_model, st.last_score, cal.court_mode)
             if built is not None:
+                built.source = getattr(cal, "source", "line_calib")
                 self._calib = built
                 self._calib_time = now
                 st.corners = self._project_corners(built)
@@ -1365,6 +1370,11 @@ class CalibrationTracker:
                     prior = (corners, self._calib.court_model)
             try:
                 cal = self.calibrator.calibrate(small, prior=prior, prior_trusted=prior is not None)
+                if cal is None and prior is not None and hasattr(self.calibrator, "validate_prior"):
+                    if not self.calibrator.validate_prior(small, prior):
+                        with self._lock:
+                            self._calib = None
+                            self._hist.clear()
             except Exception as e:  # 后台线程不能把服务搞挂
                 print(f"[calib] worker error frame={frame_no}: {e}")
                 continue
@@ -1392,7 +1402,7 @@ class CalibrationTracker:
             H=H.tolist(), H_inv=Hinv.tolist(),
             reproj_error_px=float(cal.reproj_error_px) * 0.5 * (dw / sw + dh / sh),
             keypoints_used=cal.keypoints_used, court_model=cal.court_model,
-            timestamp=cal.timestamp,
+            court_mode=cal.court_mode, timestamp=cal.timestamp,
         )
         out.source = getattr(cal, "source", "line_calib")
         return out

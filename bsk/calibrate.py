@@ -33,6 +33,7 @@ class Calibration:
     keypoints_used: int
     court_model: str
     timestamp: float
+    court_mode: str = "full"
 
     def save(self, path: str | Path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -42,6 +43,7 @@ class Calibration:
             "reproj_error_px": self.reproj_error_px,
             "keypoints_used": self.keypoints_used,
             "court_model": self.court_model,
+            "court_mode": self.court_mode,
             "timestamp": self.timestamp,
         }
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -51,7 +53,8 @@ class Calibration:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls(**data)
 
-    def is_plausible(self, img_w: int, img_h: int) -> bool:
+    def is_plausible(self, img_w: int, img_h: int, max_area_ratio: float = 1.6,
+                     min_area_ratio: float = 0.05) -> bool:
         """球场外框投影是否落在图像内的合理范围。
 
         Hough 交点噪声大时 RANSAC 会收敛到退化解（所有角点塌缩到一起），
@@ -62,7 +65,7 @@ class Calibration:
         try:
             poly = project_court_polygon(
                 np.array(self.H_inv, dtype=np.float64),
-                COURTS.get(self.court_model, FIBA),
+                COURTS.get(self.court_model, FIBA), court_mode=self.court_mode,
             )
         except (np.linalg.LinAlgError, ValueError):
             return False
@@ -73,7 +76,7 @@ class Calibration:
         x, y = poly[:, 0], poly[:, 1]
         area = 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
         img_area = float(img_w * img_h)
-        if not (0.05 * img_area <= area <= 1.6 * img_area):
+        if not (min_area_ratio * img_area <= area <= max_area_ratio * img_area):
             return False
 
         # 跨度约束，防止塌缩成一条线

@@ -70,7 +70,7 @@ class JerseyConfig:
     min_shoulder_frac: float = 0.16  # 肩宽 / 框宽：侧身、背影时肩宽塌缩
 
     # ── 采样（不是每帧都跑）
-    every_n: int = 2               # number 框只在约 28% 帧出现，2 帧采样足以连续确认
+    every_n: int = 3               # number 框只在约 28% 帧出现；3 帧采样仍可连续确认
     max_crops: int = 6             # 单帧最多识别的人数，按框面积从大到小取
     batch_size: int = 8            # 一次前向的裁片个 ��
     number_ios: float = 0.90       # number 框必须几乎完全落在球员框内

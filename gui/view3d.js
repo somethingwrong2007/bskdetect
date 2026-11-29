@@ -66,11 +66,11 @@
     error: null,
     inited: false,
     scene: null, camera: null, renderer: null,
-    courtGroup: null, playerGroup: null, canvas: null, statusEl: null,
+    courtGroup: null, playerGroup: null, canvas: null, statusEl: null, resizeObserver: null,
     dims: FALLBACK_DIMS.FIBA,
     model: 'FIBA',
     yaw: Math.PI / 2, pitch: 24 * DEG, dist: 27,
-    yawT: Math.PI / 2, pitchT: 24 * DEG, distT: 27,
+    yawT: Math.PI / 2, pitchT: 24 * DEG, distT: 27, autoFit: true,
     vid: null, quality: 'accurate', width: 960,
     enabled: false,
     demo: false, demoStart: 0,
@@ -144,6 +144,12 @@
     buildCourt(S.model);
 
     bindControls();
+    if (window.ResizeObserver) {
+      S.resizeObserver = new ResizeObserver(() => resize());
+      S.resizeObserver.observe(S.canvas);
+    } else {
+      window.addEventListener('resize', resize);
+    }
     S.inited = true;
     S.available = true;
     updateCamera(true);
@@ -160,6 +166,45 @@
     S.renderer.setSize(w, h, false);
     S.camera.aspect = w / h;
     S.camera.updateProjectionMatrix();
+    if (S.autoFit && S.courtGroup) {
+      S.distT = fitDistance();
+      S.dist = S.distT;
+    }
+  }
+
+  function fitDistance() {
+    if (!S.camera || !S.courtGroup) return S.distT;
+    const box = new T.Box3().setFromObject(S.courtGroup);
+    const corners = [];
+    for (const x of [box.min.x, box.max.x]) {
+      for (const y of [box.min.y, box.max.y]) {
+        for (const z of [box.min.z, box.max.z]) corners.push(new T.Vector3(x, y, z));
+      }
+    }
+    const cam = S.camera.clone();
+    cam.aspect = S.camera.aspect;
+    cam.updateProjectionMatrix();
+    const exceeds = (dist) => {
+      const y = Math.sin(S.pitchT) * dist;
+      const horiz = Math.cos(S.pitchT) * dist;
+      cam.position.set(Math.cos(S.yawT) * horiz, y, Math.sin(S.yawT) * horiz);
+      cam.lookAt(0, 0.8, 0);
+      cam.updateMatrixWorld();
+      for (const corner of corners) {
+        const v = corner.clone().project(cam);
+        if (Math.abs(v.x) > 0.92 || Math.abs(v.y) > 0.92) return true;
+      }
+      return false;
+    };
+    let lo = 7, hi = 150;
+    if (!exceeds(lo)) return lo;
+    if (exceeds(hi)) return hi;
+    for (let i = 0; i < 24; i++) {
+      const mid = (lo + hi) * 0.5;
+      if (exceeds(mid)) lo = mid;
+      else hi = mid;
+    }
+    return hi;
   }
 
   // ── 球场几何 ──────────────────────────────────────────────
@@ -319,6 +364,10 @@
     if (!S.camera) return;
     if (immediate) { S.yaw = S.yawT; S.pitch = S.pitchT; S.dist = S.distT; }
     const r = S.dist;
+    if (S.scene.fog) {
+      S.scene.fog.near = Math.max(55, r * 1.2);
+      S.scene.fog.far = Math.max(120, r * 2.5);
+    }
     const y = Math.sin(S.pitch) * r;
     const horiz = Math.cos(S.pitch) * r;
     S.camera.position.set(Math.cos(S.yaw) * horiz, y, Math.sin(S.yaw) * horiz);
@@ -343,9 +392,13 @@
     c.addEventListener('pointercancel', end);
     c.addEventListener('wheel', (e) => {
       e.preventDefault();
-      S.distT = Math.max(7, Math.min(90, S.distT * Math.exp(e.deltaY * 0.0012)));
+      S.distT = Math.max(7, Math.min(150, S.distT * Math.exp(e.deltaY * 0.0012)));
+      S.autoFit = false;
     }, { passive: false });
-    c.addEventListener('dblclick', () => { S.yawT = Math.PI / 2; S.pitchT = 24 * DEG; S.distT = 27; });
+    c.addEventListener('dblclick', () => {
+      S.yawT = Math.PI / 2; S.pitchT = 24 * DEG; S.autoFit = true;
+      S.distT = fitDistance();
+    });
   }
 
   // ── 球员骨架 ──────────────────────────────────────────────
@@ -775,7 +828,7 @@
     get enabled() { return S.enabled; },
     get demo() { return S.demo; },
     get renderFps() { return S.renderFps; },
-    init, toggle, setEnabled, showFrame, updatePlayers,
+    init, toggle, setEnabled, showFrame, updatePlayers, resize,
     startDemo, stopDemo,
     setVideo, setQuality, setCourtModel, setStatus,
     get state() { return S; },

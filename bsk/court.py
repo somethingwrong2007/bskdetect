@@ -238,8 +238,11 @@ def all_court_keypoints(court: Court) -> list[CourtKeypoint]:
     return kps
 
 
-def project_court_polygon(H_world_to_pixel, court: Court = FIBA) -> "np.ndarray":
+def project_court_polygon(H_world_to_pixel, court: Court = FIBA,
+                          court_mode: str = "full") -> "np.ndarray":
     """球场外框投影到像素坐标，返回 (4, 2) 多边形（用于 ROI 剔除）。
+
+    半场标定使用局部坐标：中线 x=0，底线 x=half_length。
 
     H_world_to_pixel 即标定里的 H_inv（世界→像素）。观众席与替补席都在
     这个多边形之外，用它做范围剔除最稳。
@@ -247,11 +250,12 @@ def project_court_polygon(H_world_to_pixel, court: Court = FIBA) -> "np.ndarray"
     import numpy as np
 
     hl, hw = court.half_length, court.half_width
+    x0, x1 = (0.0, hl) if court_mode == "half" else (-hl, hl)
     corners = np.array([
-        [-hl, -hw, 1.0],
-        [hl, -hw, 1.0],
-        [hl, hw, 1.0],
-        [-hl, hw, 1.0],
+        [x0, -hw, 1.0],
+        [x1, -hw, 1.0],
+        [x1, hw, 1.0],
+        [x0, hw, 1.0],
     ], dtype=np.float64)
     pts = (np.asarray(H_world_to_pixel, dtype=np.float64) @ corners.T).T
     return (pts[:, :2] / pts[:, 2:3]).astype(np.float32)

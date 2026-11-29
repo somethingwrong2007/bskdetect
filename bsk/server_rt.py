@@ -54,6 +54,7 @@ _models_lock = threading.Lock()
 _models: dict = {}
 _inference_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bsk-infer")
 _POSE_EVERY = max(1, int(os.environ.get("BSK_POSE_EVERY", "2")))
+_NUMBER_CONF = max(0.05, float(os.environ.get("BSK_NUMBER_CONF", "0.25")))
 _pose_cache: dict[str, tuple[int, list]] = {}
 _people_cache: dict[str, tuple[int, list]] = {}
 
@@ -144,7 +145,7 @@ _H_OVERRIDE_CACHE: dict = {}
 
 
 def _h_override():
-    """读取固定物 H（只做一次）。返回 (H_court_to_pixel, (W,H), court_model) 或 None。"""
+    """读取固定物 H（只做一次）。返回 (H_court_to_pixel, (W,H), court_model, court_mode) 或 None。"""
     if not _H_OVERRIDE_PATH:
         return None
     if _H_OVERRIDE_CACHE.get("path") == _H_OVERRIDE_PATH:
@@ -161,14 +162,16 @@ def _h_override():
             H = np.asarray(d.get("H_court_to_pixel", d.get("H_inv")), dtype=np.float64)
             size = (int(d.get("width", 960)), int(d.get("height", 540)))
             model = str(d.get("court_model", "FIBA"))
+            mode = str(d.get("court_mode", "full"))
         else:
             H = np.asarray(np.load(p), dtype=np.float64)
             size = (int(os.environ.get("BSK_H_OVERRIDE_W", "960")),
                     int(os.environ.get("BSK_H_OVERRIDE_H", "540")))
             model = os.environ.get("BSK_H_OVERRIDE_MODEL", "FIBA")
+            mode = os.environ.get("BSK_H_OVERRIDE_MODE", "full")
         if H.shape != (3, 3) or not np.all(np.isfinite(H)):
             raise ValueError("H 必须是有限 3x3")
-        value = (H, size, model)
+        value = (H, size, model, mode)
     except Exception as exc:
         print(f"[3D] BSK_H_OVERRIDE 读取失败，忽略: {type(exc).__name__}: {exc}")
         value = None
@@ -181,7 +184,7 @@ def _override_calibration(shape: tuple) -> Optional[calibrate.Calibration]:
     ov = _h_override()
     if ov is None:
         return None
-    H, (rw, rh), model = ov
+    H, (rw, rh), model, mode = ov
     sx, sy = shape[1] / max(rw, 1), shape[0] / max(rh, 1)
     S = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     Hs = S @ H
@@ -191,7 +194,7 @@ def _override_calibration(shape: tuple) -> Optional[calibrate.Calibration]:
         return None
     cal = calibrate.Calibration(
         H=Hpix.tolist(), H_inv=Hs.tolist(), reproj_error_px=0.0,
-        keypoints_used=4, court_model=model, timestamp=time.time(),
+        keypoints_used=4, court_model=model, court_mode=mode, timestamp=time.time(),
     )
     cal.source = "override"      # 标记：免掉"陈旧"判定，但仍要过 plausible/相机分解
     return cal
@@ -202,19 +205,22 @@ _lifters: dict[str, object] = {}
 _lift_lock = threading.Lock()
 
 
-def _get_lifter(vid: str, image_size: tuple[int, int], court_obj: court.Court):
+def _get_lifter(vid: str, image_size: tuple[int, int], court_obj: court.Court,
+                court_mode: str = "full"):
     """每个视频一份提升器：深度/身高 EMA 状态按 track_id 跨帧延续。"""
     with _models_lock:
         lifter = _lifters.get(vid)
         if lifter is None:
             from bsk.perceive.pose_lift_net import HybridPose3DLifter
 
-            lifter = HybridPose3DLifter(court=court_obj, image_size=image_size)
+            lifter = HybridPose3DLifter(court=court_obj, image_size=image_size,
+                                        court_mode=court_mode)
             _lifters[vid] = lifter
         else:
             if tuple(getattr(lifter, "image_size", ())) != tuple(image_size):
                 lifter.set_image_size(image_size)
             lifter.court = court_obj
+            lifter.court_mode = court_mode
         return lifter
 
 
@@ -228,7 +234,9 @@ def _h_gate(cal: Optional[calibrate.Calibration], shape: tuple) -> dict:
     st["source"] = src
     try:
         H = np.asarray(cal.H_inv, dtype=np.float64)
-        plausible = bool(cal.is_plausible(w, h))
+        half = getattr(cal, "court_mode", "full") == "half"
+        plausible = bool(cal.is_plausible(w, h, max_area_ratio=4.0 if half else (6.0 if src == "keypoint" else 1.6),
+                                         min_area_ratio=0.05 if half else (0.22 if src == "keypoint" else 0.05)))
         st["reproj_px"] = round(float(cal.reproj_error_px), 2)
         st["age_s"] = round(max(0.0, time.time() - float(getattr(cal, "timestamp", 0.0))), 2)
     except Exception as exc:
@@ -248,6 +256,10 @@ def _h_gate(cal: Optional[calibrate.Calibration], shape: tuple) -> dict:
         if st["age_s"] > _3D_MAX_AGE_S:
             st["reason"] = "stale"
             return st
+    if src == "pr16_points":
+        # PR16 半场 H 用来锁脚点/人体比例，不再强拆物理相机。
+        st.update(ok=True, calib_ok=True, reason="ok", method="homography")
+        return st
     from bsk.perceive.pose_3d import camera_from_homography
 
     cam = camera_from_homography(H, (w, h))
@@ -273,7 +285,9 @@ def _court_map_gate(cal: Optional[calibrate.Calibration], shape: tuple) -> dict:
     src = getattr(cal, "source", "line_calib")
     try:
         H = np.asarray(cal.H, dtype=np.float64)
-        plausible = bool(cal.is_plausible(w, h))
+        half = getattr(cal, "court_mode", "full") == "half"
+        plausible = bool(cal.is_plausible(w, h, max_area_ratio=4.0 if half else (6.0 if src == "keypoint" else 1.6),
+                                         min_area_ratio=0.05 if half else (0.22 if src == "keypoint" else 0.05)))
         st["reproj_px"] = round(float(cal.reproj_error_px), 2)
         st["age_s"] = round(max(0.0, time.time() - float(getattr(cal, "timestamp", 0.0))), 2)
         st["source"] = src
@@ -330,12 +344,16 @@ class Player3D:
 
 
 def _lift_players_2d(poses: list[schema.Pose2D], objects: list[schema.Tracked],
-                     img_shape: tuple, frame: int, status: dict) -> tuple[list[Player3D], dict]:
-    """标定不可用时把识别到的 2D 骨架投影到虚拟球场，供 3D 并排预览。"""
+                     img_shape: tuple, frame: int, status: dict,
+                     cal: Optional[calibrate.Calibration] = None) -> tuple[list[Player3D], dict]:
+    """3D 提升失败时的兜底：位置必须复用线标定反投影结果，不能再按屏幕比例瞎放。"""
     h, w = img_shape[:2]
     court_obj = court.FIBA
     boxes = {o.track_id: o.bbox_px for o in objects
              if o.category == "player" and o.bbox_px}
+    xy_by_id = {o.track_id: (o.x, o.y) for o in objects
+                if o.category == "player" and o.x is not None and o.y is not None}
+    side = int(getattr(cal, "court_side", 1)) if cal is not None else 1
     out: list[Player3D] = []
     for pose in poses:
         bbox = boxes.get(pose.track_id)
@@ -347,11 +365,18 @@ def _lift_players_2d(poses: list[schema.Pose2D], objects: list[schema.Tracked],
         x0, _y0, x1, y1 = map(float, bbox)
         foot_x, foot_y = (x0 + x1) * 0.5, y1
         scale = max(y1 - _y0, 1.0)
-        ground = np.array([(foot_x / w - 0.5) * court_obj.length,
-                           (0.5 - foot_y / h) * court_obj.width, 0.0])
+        if pose.track_id in xy_by_id:
+            gx, gy = xy_by_id[pose.track_id]
+            if side < 0:
+                gx = -gx
+            ground = np.array([gx, gy, 0.0])
+        else:
+            ground = np.array([(foot_x / w - 0.5) * court_obj.length,
+                               (0.5 - foot_y / h) * court_obj.width, 0.0])
         k3 = np.empty((17, 3), dtype=np.float64)
-        k3[:, 0] = ground[0] + (k2[:, 0] - foot_x) / scale
-        k3[:, 1] = ground[1] + (k2[:, 1] - foot_y) / scale
+        # 横向用像素 x， 高度用像素 y，纵深保持在地面锚点（没有相机外参时不做深度外推）
+        k3[:, 0] = ground[0] + (k2[:, 0] - foot_x) / scale * 0.9
+        k3[:, 1] = ground[1]
         k3[:, 2] = np.maximum(0.0, (foot_y - k2[:, 1]) / scale * 1.8)
         conf = k2[:, 2]
         visible = conf >= 0.25
@@ -376,29 +401,46 @@ def _lift_players(vid: str, poses: list[schema.Pose2D], objects: list[schema.Tra
     """把同一 FrameResult 的 2D 姿态提升到 3D；不重新检测/不预取未来帧。"""
     st = _h_gate(cal, img_shape)
     if not st["ok"]:
-        return _lift_players_2d(poses, objects, img_shape, frame, st)
+        return _lift_players_2d(poses, objects, img_shape, frame, st, cal)
     if not poses:
         st.update(ok=True, reason="no_poses", ms=0.0, n=0)
         return [], st
     H = np.asarray(cal.H_inv, dtype=np.float64)
     model = getattr(cal, "court_model", "FIBA")
     court_obj = court.COURTS.get(model, court.FIBA)
-    lifter = _get_lifter(vid, (int(img_shape[1]), int(img_shape[0])), court_obj)
+    lifter = _get_lifter(vid, (int(img_shape[1]), int(img_shape[0])), court_obj,
+                         getattr(cal, "court_mode", "full"))
     boxes = {o.track_id: o.bbox_px for o in objects
              if o.category == "player" and o.bbox_px}
+    court_xy = {o.track_id: (o.x, o.y) for o in objects
+                if o.category == "player" and o.x is not None and o.y is not None}
     t0 = time.time()
     out: list[Player3D] = []
     for p in poses:
         k = np.asarray(p.kpts, dtype=np.float64)
-        res = lifter.lift_result(k, boxes.get(p.track_id), H, p.track_id, frame)
+        res = None
+        if getattr(cal, "source", "") == "pr16_points":
+            res = lifter.lift_result_ground(k, boxes.get(p.track_id), H, p.track_id, frame,
+                                            ground_xy=court_xy.get(p.track_id))
+        if res is None:
+            res = lifter.lift_result(k, boxes.get(p.track_id), H, p.track_id, frame)
         if res is None or not bool(res.visible.any()):
             continue
         if not res.on_court:          # 离球场 4m 以外（观众/替补席）不输出
             continue
+        k3 = np.asarray(res.kpts3d, dtype=np.float64)
+        root = np.asarray(res.root, dtype=np.float64)
+        ground = np.asarray(res.ground, dtype=np.float64)
+        # 半场标定把两侧都镜像成局部 A 半场；3D 场景是整场坐标，
+        # B 侧必须把 x 镜像回去，否则人物会站到另一半场。
+        if int(getattr(cal, "court_side", 1)) < 0:
+            k3 = k3.copy(); k3[:, 0] *= -1.0
+            root = root.copy(); root[0] *= -1.0
+            ground = ground.copy(); ground[0] *= -1.0
         out.append(Player3D(
-            track_id=int(p.track_id), kpts=res.kpts3d, conf=np.asarray(res.conf, dtype=np.float64),
+            track_id=int(p.track_id), kpts=k3, conf=np.asarray(res.conf, dtype=np.float64),
             visible=np.asarray(res.visible, dtype=bool), stature=float(res.stature),
-            root=np.asarray(res.root, dtype=np.float64), ground=np.asarray(res.ground, dtype=np.float64),
+            root=root, ground=ground,
             reproj_err_px=float(res.reproj_err_px), occluded=bool(getattr(p, "occluded", False)),
             height_px=float(getattr(p, "height_px", 0.0)), bbox_px=boxes.get(p.track_id),
         ))
@@ -407,7 +449,11 @@ def _lift_players(vid: str, poses: list[schema.Pose2D], objects: list[schema.Tra
     if hasattr(lifter, "status"):
         st["net"] = lifter.status()
     if not out:
-        st["reason"] = "lift_empty"
+        fallback, fallback_status = _lift_players_2d(poses, objects, img_shape, frame, st, cal)
+        fallback_status["calib_ok"] = True
+        fallback_status["calib_reason"] = "lift_empty"
+        fallback_status["reason"] = "2d_fallback" if fallback else "lift_empty"
+        return fallback, fallback_status
     return out, st
 
 
@@ -452,6 +498,7 @@ def frame_3d_payload(vid: str, n: int, backend: str = "accurate",
     base = {
         "frame": int(n),
         "court_model": model,
+        "court_mode": getattr(r.calib, "court_mode", "full") if r is not None else "full",
         "court": court.court_dims(model),
         "profile": _PROFILE,
         "calib_ok": False,
@@ -499,12 +546,214 @@ def _get_pose_filter(vid: str, backend: str) -> PoseFilter:
         return pf
 
 
-# ── 球场标定（线分割 → 单应）────────────────────────────────
+# ── 球场标定（关键点 → 单应）────────────────────────────────
 # 标定失败/不可信时返回 None：宁可不剔除观众，也绝不误删球员。
 _CALIB_ON = os.environ.get("BSK_COURT_CALIB", "1") != "0"
-_CALIB_EVERY = max(1, int(os.environ.get("BSK_CALIB_EVERY", "10")))
-_CALIB_WEIGHTS = os.environ.get("BSK_CALIB_WEIGHTS", "checkpoints/calib_seg_mix2/best.pt")
+_CALIB_EVERY = max(1, int(os.environ.get("BSK_CALIB_EVERY", "5")))
+_CALIB_MODEL = os.environ.get("BSK_CALIB_MODEL", "NBA").upper()
+_CALIB_BACKEND = os.environ.get("BSK_CALIB_BACKEND", "pr16").strip().lower()
+_PR16_WEIGHTS = Path("data/models/court_keypoints16_resnet.onnx")
+_RFDETR_WEIGHTS = Path("checkpoints/rfdetr_court_keypoint_nba_v1/checkpoint_best_ema.pth")
+_CALIB_WEIGHTS = os.environ.get(
+    "BSK_CALIB_WEIGHTS",
+    str(_PR16_WEIGHTS) if _CALIB_BACKEND == "pr16"
+    else str(_RFDETR_WEIGHTS) if _CALIB_BACKEND == "rfdetr"
+    else ("checkpoints/calib_keypoint_nba_v3_real/best.pt" if _CALIB_MODEL == "NBA"
+          else "checkpoints/calib_keypoint_fiba_v2/best.pt"),
+)
 _calib_trackers: dict = {}
+_pr16_keypoints: dict[tuple[str, int], list] = {}
+_pr16_status: dict[tuple[str, int], dict] = {}
+_pr16_overlays: dict[str, object] = {}
+
+
+class _PR16CalibrationTracker:
+    def __init__(self, vid: str, weights: str):
+        from bsk.perceive.court_keypoints import CourtKeypointModel, KEYPOINT_SPECS, KeypointConfig
+
+        self.vid = vid
+        self.world = {name: np.asarray(world, dtype=np.float64) for name, world in KEYPOINT_SPECS}
+        self.model = CourtKeypointModel(KeypointConfig(weights=weights, device="cuda"))
+        self.last_calibration = None
+        self.debug_h = os.environ.get("BSK_PR16_DEBUG_H", "1") == "1"
+        self.force_h = os.environ.get("BSK_PR16_FORCE_H", "0") == "1"
+        # 关键点模型每帧约 18ms；镜头移动缓慢，每 2 帧足够。
+        self.every = max(1, int(os.environ.get("BSK_PR16_EVERY", "3")))
+        self._last_update_frame = -10 ** 9
+        self._last_shape = None
+        self._last_detections: list = []
+        self._last_status: dict = {}
+
+    @property
+    def age_s(self) -> float:
+        return 0.0 if self.last_calibration is not None else 1e9
+
+    _TRUST = {
+        1: ["corner_A_far", "corner_B_far", "three_corner_A_near", "three_corner_A_far",
+            "ft_A_near", "ft_A_far"],
+        -1: ["corner_A_near", "corner_B_near", "three_corner_B_near", "three_corner_B_far",
+             "ft_B_near", "ft_B_far"],
+    }
+
+    def _fit_trusted(self, named: dict):
+        """底线组 + 禁区角点 5 点拟合。
+
+        全点 RANSAC 在低分辨率下留一法会因单个点抖动把整帧判成不稳定；
+        这几个点才是球场结构的硬约束，拟合稳定且与画线模块保持一致。
+        """
+        side = 1 if sum(n in named for n in self._TRUST[1]) >= \
+            sum(n in named for n in self._TRUST[-1]) else -1
+        world, pixel = [], []
+        for name in self._TRUST[side]:
+            if name not in named:
+                continue
+            x, y = self.world[name]
+            if name.startswith("ft_"):
+                y = float(np.copysign(2.45, y))
+            if side < 0:
+                x = -x
+            world.append([x, y])
+            pixel.append(named[name].pixel)
+        if len(world) < 4:
+            return None
+        W = np.asarray(world, dtype=np.float64)
+        P = np.asarray(pixel, dtype=np.float64)
+        H, mask = cv2.findHomography(W, P, cv2.RANSAC, 8.0, maxIters=4000, confidence=0.999)
+        if H is None or mask is None or int(mask.sum()) < 4 or not np.all(np.isfinite(H)):
+            return None
+        inl = mask.ravel().astype(bool)
+        H, _ = cv2.findHomography(W[inl], P[inl], 0)
+        if H is None or not np.all(np.isfinite(H)):
+            return None
+        res = np.linalg.norm(cv2.perspectiveTransform(W[inl].reshape(-1, 1, 2), H)[:, 0] - P[inl], axis=1)
+        median = float(np.median(res))
+        cond = float(np.linalg.cond(H))
+        if median > 10.0 or cond > 2.0e5:
+            return None
+        return H, median, cond, int(inl.sum()), side
+
+    def _fit_points(self, detections):
+        named = [point for point in detections if point.name in self.world and point.confidence >= 0.35]
+        if len(named) < 4:
+            return None, {"reason": "too_few_points", "visible": len(named), "inliers": 0}
+        named_map = {point.name: point for point in named}
+        trusted = self._fit_trusted(named_map)
+        if trusted is not None:
+            H_t, median_t, cond_t, inl_t, side = trusted
+            calibration = calibrate.Calibration(
+                H=np.linalg.inv(H_t).tolist(), H_inv=H_t.tolist(),
+                reproj_error_px=median_t, keypoints_used=inl_t,
+                court_model="FIBA", court_mode="half", timestamp=time.time(),
+            )
+            calibration.source = "pr16_points"
+            calibration.keypoints = detections
+            calibration.court_side = int(side)
+            status = {"reason": "ok", "visible": len(named), "inliers": inl_t,
+                      "condition": cond_t, "loo_median_px": 0.0, "loo_max_px": 0.0,
+                      "median_reproj_px": median_t, "stable": True, "fit": "trusted"}
+            return calibration, status
+        pixel = np.asarray([point.pixel for point in named], dtype=np.float64)
+        world = np.asarray([self.world[point.name] for point in named], dtype=np.float64)
+        try:
+            H, mask = cv2.findHomography(world, pixel, cv2.RANSAC, 8.0,
+                                         maxIters=5000, confidence=0.999)
+        except cv2.error:
+            return None, {"reason": "ransac_failed", "visible": len(named), "inliers": 0}
+        if H is None or mask is None or int(mask.sum()) < 4:
+            return None, {"reason": "ransac_failed", "visible": len(named), "inliers": 0}
+        inliers = mask.ravel().astype(bool)
+        H, _ = cv2.findHomography(world[inliers], pixel[inliers], 0)
+        if H is None or not np.all(np.isfinite(H)):
+            return None, {"reason": "invalid_homography", "visible": len(named), "inliers": 0}
+        projected = cv2.perspectiveTransform(world.reshape(-1, 1, 2), H)[:, 0]
+        errors = np.linalg.norm(projected - pixel, axis=1)
+        median_error = float(np.median(errors[inliers]))
+        condition = float(np.linalg.cond(H))
+        loo_errors = []
+        if int(inliers.sum()) >= 5:
+            for index in np.flatnonzero(inliers):
+                keep = inliers.copy()
+                keep[index] = False
+                candidate, _ = cv2.findHomography(world[keep], pixel[keep], 0)
+                if candidate is None or not np.all(np.isfinite(candidate)):
+                    loo_errors.append(float("inf"))
+                    continue
+                predicted = cv2.perspectiveTransform(world[index:index + 1].reshape(-1, 1, 2), candidate)[0, 0]
+                loo_errors.append(float(np.linalg.norm(predicted - pixel[index])))
+        loo_median = float(np.median(loo_errors)) if loo_errors else 0.0
+        loo_max = float(np.max(loo_errors)) if loo_errors else 0.0
+        stable = condition <= 100000.0 and loo_median <= 20.0 and loo_max <= 120.0
+        inlier_world = world[inliers]
+        half = bool(np.all(inlier_world[:, 0] >= -0.5) or np.all(inlier_world[:, 0] <= 0.5))
+        H_local = H.copy()
+        if half and float(np.mean(inlier_world[:, 0])) < 0:
+            H_local = H @ np.diag([-1.0, 1.0, 1.0])
+        calibration = calibrate.Calibration(
+            H=np.linalg.inv(H_local).tolist(), H_inv=H_local.tolist(),
+            reproj_error_px=median_error, keypoints_used=int(inliers.sum()),
+            court_model="FIBA", court_mode="half" if half else "full", timestamp=time.time(),
+        )
+        calibration.source = "pr16_points"
+        calibration.keypoints = detections
+        calibration.court_side = -1 if (half and float(np.mean(inlier_world[:, 0])) < 0) else 1
+        status = {"reason": "ok" if stable else "unstable_points", "visible": len(named),
+                  "inliers": int(inliers.sum()), "condition": condition,
+                  "loo_median_px": loo_median, "loo_max_px": loo_max,
+                  "median_reproj_px": median_error, "stable": stable}
+        if not stable and not self.force_h:
+            return None, status
+        if not stable:
+            status["reason"] = "forced_unstable_points"
+        return calibration, status
+
+    def update(self, frame_no: int, rgb: np.ndarray):
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        # 关键点必须和解析分辨率绑定：前端会按帧耗时自动降档，
+        # 同一帧在不同宽度下都分析过时不能互相覆盖。
+        key = (self.vid, frame_no, h, w)
+        if (self.last_calibration is not None and self._last_shape == (h, w)
+                and frame_no >= self._last_update_frame
+                and frame_no - self._last_update_frame < self.every):
+            _pr16_keypoints[key] = self._last_detections
+            st = dict(self._last_status)
+            st["cached"] = True
+            _pr16_status[key] = st
+            if len(_pr16_keypoints) > 512:
+                _pr16_keypoints.pop(next(iter(_pr16_keypoints)))
+                _pr16_status.pop(next(iter(_pr16_status)), None)
+            return self.last_calibration
+
+        detections = list(self.model.predict(rgb)) if self.model.ready else []
+        _pr16_keypoints[key] = detections
+        calibration = None
+        if not self.model.ready:
+            status = {"valid": False, "reason": "model_unavailable", "source": "pr16_points",
+                      "inliers": 0, "visible": 0}
+        elif not self.debug_h:
+            status = {"valid": False, "reason": "point_only", "source": "pr16_points",
+                      "inliers": 0, "visible": len(detections)}
+        else:
+            calibration, fit_status = self._fit_points(detections)
+            if calibration is None and self.last_calibration is not None:
+                # 少一个关键点时用上一帧 H 续命；否则整片球场线会瞬间消失。
+                age = time.time() - float(getattr(self.last_calibration, "timestamp", 0.0))
+                stale_s = float(os.environ.get("BSK_PR16_STALE_S", "0.6"))
+                if age <= stale_s:
+                    calibration = self.last_calibration
+                    fit_status = {**fit_status, "reason": "stale_previous",
+                                  "stale_s": round(age, 3), "valid": True}
+            status = {"valid": calibration is not None, "source": "pr16_points",
+                      **fit_status, "inliers": fit_status.get("inliers", 0)}
+        _pr16_status[key] = status
+        if len(_pr16_keypoints) > 512:
+            _pr16_keypoints.pop(next(iter(_pr16_keypoints)))
+            _pr16_status.pop(next(iter(_pr16_status)), None)
+        self._last_update_frame = frame_no
+        self._last_shape = (h, w)
+        self._last_detections = detections
+        self._last_status = status
+        self.last_calibration = calibration
+        return calibration
 
 
 def _get_calib_tracker(vid: str):
@@ -512,9 +761,19 @@ def _get_calib_tracker(vid: str):
     with _models_lock:
         tr = _calib_trackers.get(vid)
         if tr is None:
-            from bsk.line_calib import CalibrationTracker, LineCalibrator
+            if _CALIB_BACKEND == "pr16":
+                tr = _calib_trackers[vid] = _PR16CalibrationTracker(vid, _CALIB_WEIGHTS)
+                return tr
+            from bsk.line_calib import CalibrationTracker
 
-            calib = LineCalibrator(weights=_CALIB_WEIGHTS, label=vid)
+            if _CALIB_BACKEND == "rfdetr":
+                from bsk.court_keypoint_rfdetr import RFDETRCourtKeypointCalibrator
+                calib = RFDETRCourtKeypointCalibrator(
+                    weights=_CALIB_WEIGHTS, court_model=_CALIB_MODEL, device="cuda")
+            else:
+                from bsk.calib_keypoint_infer import KeypointCalibrator
+                calib = KeypointCalibrator(weights=_CALIB_WEIGHTS, court_model=_CALIB_MODEL,
+                                           size=(540, 960), device="cuda")
             tr = _calib_trackers[vid] = CalibrationTracker(
                 calib, every=_CALIB_EVERY, window=5, stale_s=2.0)
         return tr
@@ -752,13 +1011,14 @@ def _get_court_bounds(H_world_to_pixel: np.ndarray, img_shape: tuple) -> Optiona
     return (x_min, y_min, x_max, y_max)
 
 
-def _court_polygon(H_world_to_pixel: np.ndarray, court_model: str = "FIBA") -> Optional[np.ndarray]:
+def _court_polygon(H_world_to_pixel: np.ndarray, court_model: str = "FIBA",
+                   court_mode: str = "full") -> Optional[np.ndarray]:
     """球场外框多边形（像素）。比外接矩形更贴合：矩形会把角落里的人群一起收进来。"""
     if H_world_to_pixel is None:
         return None
     from bsk.court import COURTS, project_court_polygon
 
-    poly = project_court_polygon(H_world_to_pixel, COURTS.get(court_model, court.FIBA))
+    poly = project_court_polygon(H_world_to_pixel, COURTS.get(court_model, court.FIBA), court_mode)
     if not np.all(np.isfinite(poly)):
         return None
     return poly
@@ -890,7 +1150,8 @@ def analyze_frame_realtime(
     # Apply court ROI mask from calibration (use court->pixel matrix)
     # 掩码目前只用于运动比例统计，没必要每帧重算（1080p 填充+膨胀约几 ms）
     if H_inv_court_to_pixel is not None and n % 30 == 0:
-        apply_court_roi_from_calibration(roi_tracker, H_inv_court_to_pixel, rgb.shape)
+        apply_court_roi_from_calibration(roi_tracker, H_inv_court_to_pixel, rgb.shape,
+                                         court_model=cal.court_model, court_mode=cal.court_mode)
     
     # 2. RF-DETR 每帧运行；RTMO 关键点默认每 2 帧更新，时序层负责补帧。
     pose_model = _get_rtmo()
@@ -915,7 +1176,8 @@ def analyze_frame_realtime(
         det_thr = 0.30
     else:
         ppl = pose_people
-    court_poly = _court_polygon(H_inv_court_to_pixel, cal.court_model) if cal is not None else None
+    court_poly = _court_polygon(H_inv_court_to_pixel, cal.court_model, cal.court_mode) \
+        if cal is not None else None
     court_margin = 0.0
     if court_poly is not None:
         age = (time.time() - cal.timestamp) if cal_tracker is None else cal_tracker.age_s
@@ -1033,7 +1295,7 @@ def analyze_frame_realtime(
         t_j0 = time.time()
         try:
             number_boxes = [d.bbox for d in rfdetr_dets
-                            if d.class_name == "number" and d.conf >= 0.4]
+                            if d.class_name == "number" and d.conf >= _NUMBER_CONF]
             jersey_rec.recognize(vid, n, rgb, objects, poses,
                                  number_boxes=number_boxes)
         except Exception as exc:  # 号码是附加信息，坏了不能拖垮实时链路
@@ -1051,7 +1313,8 @@ def analyze_frame_realtime(
         image_shape=rgb.shape[:2], calibration_status=status_court2d,
     ))
     objects, off_court = filter_confident_off_court(
-        objects, status_court2d, getattr(cal, "court_model", "FIBA"))
+        objects, status_court2d, getattr(cal, "court_model", "FIBA"),
+        court_mode=getattr(cal, "court_mode", "full"))
     if off_court:
         dropped_ids = {o.track_id for o in off_court}
         poses = [p for p in poses if p.track_id not in dropped_ids]
@@ -1157,6 +1420,21 @@ def render_frame_realtime(
     
     # 标定信息
     H_inv = np.asarray(cached.calib.H_inv, dtype=np.float64) if cached.calib else None
+    court_keypoints = (getattr(cached.calib, "keypoints", None)
+                       if cached.calib is not None else None)
+    if not court_keypoints:
+        court_keypoints = _pr16_keypoints.get((vid, n, h, w))
+    court_drawer = None
+    if (_CALIB_BACKEND == "pr16" and cached.calib is not None and H_inv is not None
+            and court_keypoints and layers.court
+            and getattr(cached.calib, "court_mode", "full") == "half"):
+        from bsk.pr16_court_render import PR16CourtOverlay
+
+        overlay = _pr16_overlays.get(vid)
+        if overlay is None:
+            overlay = _pr16_overlays[vid] = PR16CourtOverlay(refresh=10)
+        overlay.update(rgb, H_inv, court_keypoints, n)
+        court_drawer = overlay.draw
     
     # Use court model from request parameter or calibration
     court_obj = court.COURTS.get(court_model, court.FIBA)
@@ -1194,7 +1472,15 @@ def render_frame_realtime(
     
     # 构建 notes
     notes = []
-    if cached.calib:
+    if _CALIB_BACKEND == "pr16":
+        pr_status = _pr16_status.get((vid, n, h, w), {})
+        notes.append(f"calib: PR16 valid={pr_status.get('valid', False)} "
+                     f"reason={pr_status.get('reason', 'pending')} "
+                     f"source={pr_status.get('source', '-')} "
+                     f"inliers={pr_status.get('inliers', 0)} "
+                     f"cond={pr_status.get('condition', 0):.0f} "
+                     f"loo={pr_status.get('loo_max_px', 0):.0f}px")
+    elif cached.calib:
         src = getattr(cached.calib, "source", "line_calib")
         age = max(0.0, time.time() - cached.calib.timestamp)
         tail = " (stale)" if age > 0.35 else ""
@@ -1202,7 +1488,7 @@ def render_frame_realtime(
             notes.append(f"calib: override {cached.calib.court_model}")
         else:
             notes.append(f"calib: ok err={cached.calib.reproj_error_px:.1f}px "
-                         f"{cached.calib.court_model}{tail}")
+                         f"{cached.calib.court_model}/{cached.calib.court_mode}{tail}")
     else:
         notes.append("calib: FAILED")
     if cached.court_cut:
@@ -1235,8 +1521,11 @@ def render_frame_realtime(
         sources={"boxes": "realtime", "pose": "realtime", "seg": "realtime" if cached.segments else "none",
                  "ball": "none", "camera": "realtime"},
         notes=notes,
-        calib_H_inv=H_inv,
+        calib_H_inv=None if court_drawer is not None else H_inv,
         court_model=court_obj,
+        court_mode=getattr(cached.calib, "court_mode", "full"),
+        court_keypoints=court_keypoints,
+        court_drawer=court_drawer,
         in_place=True,  # rgb 由本函数独占，省一次整幅拷贝
     )
     

@@ -145,6 +145,16 @@ def draw_pose(img, pose: Pose2D, conf: float = JOINT_CONF, show_names: bool = Fa
     draw_poses(img, [pose], conf)
 
 
+def draw_court_keypoints(img, keypoints, conf: float = 0.35) -> None:
+    for keypoint in keypoints or []:
+        if float(getattr(keypoint, "confidence", 0.0)) < conf:
+            continue
+        x, y = (int(round(value)) for value in keypoint.pixel)
+        cv2.circle(img, (x, y), 4, (255, 0, 255), -1, cv2.LINE_AA)
+        cv2.putText(img, keypoint.name, (x + 5, max(10, y - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 0, 255), 1, cv2.LINE_AA)
+
+
 def draw_segments(img, segments: list[Segment2D], alpha: float = 0.35) -> None:
     if not segments:
         return
@@ -186,8 +196,9 @@ def draw_trail(img, objects: list[Tracked], history: list[tuple[int, float, floa
         cv2.circle(img, tuple(pts[-1]), 6, (255, 255, 255), 1, cv2.LINE_AA)
 
 
-def draw_court_lines(img, H_inv: np.ndarray, court: "Court", color=(0, 255, 200), thick: int = 1) -> None:
-    """把球场线通过 H_inv 投影到像素空间。"""
+def draw_court_lines(img, H_inv: np.ndarray, court: "Court", color=(0, 255, 200), thick: int = 1,
+                     court_mode: str = "full") -> None:
+    """把球场线通过 H_inv 投影到像素空间；半场模式只使用 x>=0 的局部半场。"""
     from bsk.court import FIBA, Court
     import math
 
@@ -231,16 +242,24 @@ def draw_court_lines(img, H_inv: np.ndarray, court: "Court", color=(0, 255, 200)
     hl, hw = c.half_length, c.half_width
     edge = c.line_half
 
-    draw_line_seg(-hl - edge, -hw - edge, hl + edge, -hw - edge)
-    draw_line_seg(hl + edge, -hw - edge, hl + edge, hw + edge)
-    draw_line_seg(hl + edge, hw + edge, -hl - edge, hw + edge)
-    draw_line_seg(-hl - edge, hw + edge, -hl - edge, -hw - edge)
+    if court_mode == "half":
+        draw_line_seg(0, -hw - edge, hl + edge, -hw - edge)
+        draw_line_seg(hl + edge, -hw - edge, hl + edge, hw + edge)
+        draw_line_seg(hl + edge, hw + edge, 0, hw + edge)
+        ext = c.line_half + c.center_line_extension
+        draw_line_seg(0, -(hw + ext), 0, hw + ext)
+    else:
+        draw_line_seg(-hl - edge, -hw - edge, hl + edge, -hw - edge)
+        draw_line_seg(hl + edge, -hw - edge, hl + edge, hw + edge)
+        draw_line_seg(hl + edge, hw + edge, -hl - edge, hw + edge)
+        draw_line_seg(-hl - edge, hw + edge, -hl - edge, -hw - edge)
     # 中线（FIBA 向外延长 0.15 m）
     ext = c.line_half + c.center_line_extension
-    draw_line_seg(0, -(hw + ext), 0, hw + ext)
+    if court_mode != "half":
+        draw_line_seg(0, -(hw + ext), 0, hw + ext)
 
     # 两个半场的三分线 + 罚球区
-    for side_sign in (1, -1):
+    for side_sign in ((1,) if court_mode == "half" else (1, -1)):
         bl = hl * side_sign
         rim_x = bl - c.rim_offset_from_baseline * side_sign
         ft_x = bl - c.free_throw_center_dist * side_sign
@@ -284,7 +303,8 @@ def draw_court_lines(img, H_inv: np.ndarray, court: "Court", color=(0, 255, 200)
         draw_line_seg(back_x, rr, rim_x, rr)
 
     # 中圈
-    draw_arc(0, 0, c.center_circle_center_radius, 0, 360, 72)
+    if court_mode != "half":
+        draw_arc(0, 0, c.center_circle_center_radius, 0, 360, 72)
 
 
 def draw_hud(
@@ -333,14 +353,21 @@ def render_frame(
     notes: list[str] | None = None,
     calib_H_inv: np.ndarray | None = None,
     court_model: "Court | None" = None,
+    court_mode: str = "full",
+    court_keypoints=None,
+    court_drawer=None,
     in_place: bool = False,
 ) -> np.ndarray:
     layers = layers or Layers()
     out = rgb if in_place else rgb.copy()
     scale = min(out.shape[1] / 1280.0, out.shape[0] / 720.0)
 
-    if layers.court and calib_H_inv is not None and court_model is not None:
-        draw_court_lines(out, calib_H_inv, court_model)
+    if layers.court and court_drawer is not None:
+        court_drawer(out)
+    elif layers.court and calib_H_inv is not None and court_model is not None:
+        draw_court_lines(out, calib_H_inv, court_model, court_mode=court_mode)
+    if court_keypoints:
+        draw_court_keypoints(out, court_keypoints)
     if layers.floor and floor is not None:
         draw_mask(out, floor, (80, 200, 255), 0.30)
     if layers.motion and motion is not None:
@@ -367,4 +394,5 @@ def to_jpeg(rgb: np.ndarray, quality: int = 82) -> bytes:
     return buf.tobytes()
 
 
-__all__ = ["Layers", "draw_boxes", "draw_pose", "draw_segments", "draw_trail", "render_frame", "timecode", "to_jpeg"]
+__all__ = ["Layers", "draw_boxes", "draw_pose", "draw_segments", "draw_trail", "draw_court_lines",
+           "draw_court_keypoints", "render_frame", "timecode", "to_jpeg"]

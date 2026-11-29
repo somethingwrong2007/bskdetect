@@ -8,6 +8,7 @@ __pycache__/
 .pytest_cache/
 
 # 素材与产物不入库：转播片段有版权，不能进开源仓库
+datasets/
 data/raw/
 data/derived/
 data/models/
@@ -34,6 +35,7 @@ data/basketball_github/
 data/basketball_roboflow.zip
 data/_seg_mix_old/
 outputs/
+output/
 *.mp4
 *.mkv
 *.ts

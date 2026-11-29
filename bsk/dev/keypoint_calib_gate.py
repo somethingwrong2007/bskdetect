@@ -5,17 +5,51 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from bsk.calib_keypoint import project_keypoints
+from bsk.calib_keypoint import half_keypoint_view, project_keypoints
 from bsk.calib_keypoint_infer import KeypointCalibrator
 from bsk.court import COURTS, project_court_polygon
 from bsk.dev.synth_calib_gate import _error_metrics
+from bsk.render import draw_court_lines
+
+
+def _half_gt(record, size):
+    side, points, visible = half_keypoint_view(record, size)
+    src_h, src_w = record["image_size"]
+    h, w = size
+    resize = np.array([[w / src_w, 0, 0], [0, h / src_h, 0], [0, 0, 1]], np.float64)
+    mirror = np.array([[-1, 0, w - 1], [0, 1, 0], [0, 0, 1]], np.float64)
+    local = np.array([[-1, 0, 0], [0, 1, 0], [0, 0, 1]], np.float64)
+    transform = mirror if side == "B" else np.eye(3)
+    world_transform = local if side == "B" else np.eye(3)
+    H = transform @ resize @ np.asarray(record["H_world_to_px"], np.float64) @ world_transform
+    if side == "B":
+        points = points.copy()
+        points[:, 0] = w - 1 - points[:, 0]
+    return side, points, visible, H
+
+
+def _half_error(record, calibration, size, court):
+    _side, _points, _visible, gt_h = _half_gt(record, size)
+    gt_world = np.array([[0, -court.half_width], [court.half_length, -court.half_width],
+                         [court.half_length, court.half_width], [0, court.half_width]], np.float64)
+    h, w = size
+    gt_px = cv2.perspectiveTransform(gt_world.reshape(-1, 1, 2), gt_h)[:, 0]
+    pred_px = cv2.perspectiveTransform(gt_world.reshape(-1, 1, 2),
+                                       np.asarray(calibration.H_inv, np.float64))[:, 0]
+    pixel_error = float(np.mean(np.linalg.norm(gt_px - pred_px, axis=1)))
+    pred_to_world = cv2.perspectiveTransform(gt_px.reshape(-1, 1, 2),
+                                             np.asarray(calibration.H, np.float64))[:, 0]
+    sym_rmse = float(np.sqrt(np.mean((pred_to_world - gt_world) ** 2)))
+    return {"pixel_error_px": pixel_error, "sym_rmse_m": sym_rmse,
+            "sym_max_m": float(np.max(np.linalg.norm(pred_to_world - gt_world, axis=1)))}
+
 
 
 def main() -> None:
@@ -27,26 +61,48 @@ def main() -> None:
     parser.add_argument("--size", default="540x960")
     parser.add_argument("--device", default=None)
     parser.add_argument("--conf", type=float, default=0.5)
+    parser.add_argument("--half", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     h, w = (int(v) for v in args.size.lower().split("x"))
     records = json.loads((args.data / args.split / "meta.json").read_text(encoding="utf-8"))
     records = [r for r in records if r.get("calibratable_gt")]
+    if args.half:
+        usable = []
+        for record in records:
+            try:
+                half_keypoint_view(record, (h, w))
+            except ValueError:
+                continue
+            usable.append(record)
+        records = usable
+    if not records:
+        raise ValueError("no records contain a visible half court")
     if len(records) > args.n:
         indices = np.linspace(0, len(records) - 1, args.n).astype(int)
         records = [records[i] for i in indices]
     court_model = records[0]["court_model"]
+    court = COURTS[court_model]
     calibrator = KeypointCalibrator(args.weights, court_model, (h, w), device=args.device, conf_thr=args.conf)
     results = []
     overlays = []
     started = time.time()
     pck_hits = pck_visible = 0
+    mode_total = Counter()
+    mode_fit = Counter()
+    mode_pck_hits = Counter()
+    mode_pck_visible = Counter()
     for i, record in enumerate(records):
         idx = record["idx"]
         rgb = np.asarray(Image.open(args.data / args.split / "images" / f"{idx:06d}.jpg").convert("RGB"))
         calibration, diag = calibrator.predict(rgb)
-        metrics = _error_metrics(record, calibration, (h, w)) if calibration else None
-        gt_px, gt_visible = project_keypoints(record, (h, w))
+        metrics = (_half_error(record, calibration, (h, w), court)
+                   if args.half and calibration else
+                   _error_metrics(record, calibration, (h, w)) if calibration else None)
+        if args.half:
+            _side, gt_px, gt_visible, gt_h = _half_gt(record, (h, w))
+        else:
+            gt_px, gt_visible = project_keypoints(record, (h, w))
         pred_px = np.asarray(diag.get("pixel", []), dtype=np.float64)
         pred_visible = np.asarray(diag.get("visible_mask", []), dtype=bool)
         if pred_px.shape == gt_px.shape:
@@ -54,15 +110,25 @@ def main() -> None:
             mask = gt_visible & pred_visible
             pck_visible += int(gt_visible.sum())
             pck_hits += int((error[mask] <= 5.0).sum()) if mask.any() else 0
+            mode_pck_visible[record["camera_mode"]] += int(gt_visible.sum())
+            mode_pck_hits[record["camera_mode"]] += int((error[mask] <= 5.0).sum()) if mask.any() else 0
+        mode_total[record["camera_mode"]] += 1
+        if calibration is not None:
+            mode_fit[record["camera_mode"]] += 1
         result = {"idx": idx, "camera_mode": record["camera_mode"], "fit_ok": calibration is not None,
                   "error": metrics, "diag": diag}
         results.append(result)
         if metrics:
-            gt_poly = project_court_polygon(np.array(record["H_world_to_px"]), COURTS[court_model])
-            pred_poly = project_court_polygon(np.array(calibration.H_inv), COURTS[court_model])
             overlay = rgb.copy()
-            cv2.polylines(overlay, [np.rint(gt_poly).astype(np.int32)], True, (0, 255, 0), 2)
-            cv2.polylines(overlay, [np.rint(pred_poly).astype(np.int32)], True, (255, 0, 255), 2)
+            if args.half:
+                draw_court_lines(overlay, gt_h, court, color=(0, 255, 0), court_mode="half")
+                draw_court_lines(overlay, np.asarray(calibration.H_inv), court,
+                                 color=(255, 0, 255), court_mode="half")
+            else:
+                gt_poly = project_court_polygon(np.array(record["H_world_to_px"]), court)
+                pred_poly = project_court_polygon(np.array(calibration.H_inv), court)
+                cv2.polylines(overlay, [np.rint(gt_poly).astype(np.int32)], True, (0, 255, 0), 2)
+                cv2.polylines(overlay, [np.rint(pred_poly).astype(np.int32)], True, (255, 0, 255), 2)
             cv2.putText(overlay, f"{idx} symRMSE={metrics['sym_rmse_m'] * 100:.1f}cm", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             overlays.append((metrics["sym_rmse_m"], overlay))
@@ -79,6 +145,9 @@ def main() -> None:
         "p90_sym_rmse_m": float(np.percentile([r["error"]["sym_rmse_m"] for r in valid], 90)) if valid else None,
         "max_sym_rmse_m": max((r["error"]["sym_max_m"] for r in valid), default=None),
         "mode_rmse_m": {k: float(np.mean(v)) for k, v in by_mode.items()},
+        "mode_coverage": {k: round(mode_fit[k] / n, 4) for k, n in mode_total.items()},
+        "mode_pck5": {k: round(mode_pck_hits[k] / max(mode_pck_visible[k], 1), 4)
+                      for k in mode_total},
         "elapsed_s": time.time() - started, "target_m": 0.10,
     }
     summary["target_met"] = bool(valid and summary["coverage"] >= 0.90 and summary["p90_sym_rmse_m"] <= 0.10)

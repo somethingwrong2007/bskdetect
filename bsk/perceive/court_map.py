@@ -142,6 +142,16 @@ def _local_metric(H: np.ndarray, u: float, v: float) -> float | None:
     return max(math.hypot(x - centre[0], y - centre[1]) for x, y in neighbours)
 
 
+def _inside_world(x: float, y: float, court_obj, margin: float, court_mode: str,
+                  margin_y: float | None = None) -> bool:
+    y_margin = margin if margin_y is None else margin_y
+    if abs(float(y)) > court_obj.half_width + y_margin:
+        return False
+    if court_mode == "half":
+        return -margin <= float(x) <= court_obj.half_length + margin
+    return abs(float(x)) <= court_obj.half_length + margin
+
+
 def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
           trusted_calibration: bool = False) -> tuple[dict, np.ndarray | None, object | None]:
     st: dict = {"ok": False, "calib_ok": False, "reason": "no_calib"}
@@ -153,6 +163,7 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
         H = np.asarray(cal.H, dtype=np.float64)
         H_inv = np.asarray(cal.H_inv, dtype=np.float64)
         model = str(getattr(cal, "court_model", "FIBA"))
+        court_mode = str(getattr(cal, "court_mode", "full"))
         court_obj = court.COURTS.get(model, court.FIBA)
         timestamp = float(cal.timestamp)
         reproj = float(cal.reproj_error_px)
@@ -161,7 +172,8 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
     except Exception as exc:
         st.update(reason="calib_invalid", detail=f"{type(exc).__name__}: {exc}")
         return st, None, None
-    st.update(court_model=model, reproj_px=round(reproj, 3), age_s=round(age, 3))
+    st.update(court_model=model, court_mode=court_mode, reproj_px=round(reproj, 3),
+              age_s=round(age, 3))
     if H.shape != (3, 3) or H_inv.shape != (3, 3):
         st["reason"] = "h_invalid"
         return st, None, None
@@ -192,10 +204,12 @@ def _gate(cal, image_shape, now_s, max_age_s, max_reproj_px,
         st["reason"] = "h_degenerate"
         return st, None, None
     # H_inv 必须真是当前 H 的逆；允许单应任意非零缩放。
-    corners = np.array([[-court_obj.half_length, -court_obj.half_width],
-                        [court_obj.half_length, -court_obj.half_width],
-                        [court_obj.half_length, court_obj.half_width],
-                        [-court_obj.half_length, court_obj.half_width],
+    x0, x1 = (0.0, court_obj.half_length) if court_mode == "half" else \
+        (-court_obj.half_length, court_obj.half_length)
+    corners = np.array([[x0, -court_obj.half_width],
+                        [x1, -court_obj.half_width],
+                        [x1, court_obj.half_width],
+                        [x0, court_obj.half_width],
                         [0.0, 0.0]], dtype=np.float64)
     scale = float(np.sum(computed_inv * H_inv) / max(np.sum(H_inv * H_inv), 1e-30))
     inv_error = float(np.linalg.norm(computed_inv - scale * H_inv) /
@@ -313,7 +327,7 @@ class CourtMapState:
         shape = tuple(int(v) for v in image_shape) if image_shape is not None else None
         self._reset_for_camera_change(H, shape)
         kpts_by_id = {p.track_id: p for p in poses}
-        half_l, half_w = court_obj.half_length, court_obj.half_width
+        court_mode = str(getattr(cal, "court_mode", "full"))
         reasons: dict[str, int] = {}
         audits: list[dict] = []
         seen: set[int] = set()
@@ -353,8 +367,8 @@ class CourtMapState:
                             measurement = None
                             measurement_reason = "projection_degenerate"
                             reasons["projection_degenerate"] = reasons.get("projection_degenerate", 0) + 1
-                        elif (abs(measurement[0]) > half_l + margin_m or
-                              abs(measurement[1]) > half_w + margin_m):
+                        elif not _inside_world(measurement[0], measurement[1], court_obj,
+                                               margin_m, court_mode):
                             measurement = None
                             measurement_reason = "outside_court"
                             reasons["outside_court"] = reasons.get("outside_court", 0) + 1
@@ -386,8 +400,7 @@ class CourtMapState:
                 P = F @ state.covariance @ F.T + Q
                 prior = F @ np.array([state.x, state.y, state.vx, state.vy])
                 if (math.hypot(float(prior[2]), float(prior[3])) <= MAX_SPEED_M_S and
-                        abs(float(prior[0])) <= half_l + margin_m and
-                        abs(float(prior[1])) <= half_w + margin_m):
+                        _inside_world(prior[0], prior[1], court_obj, margin_m, court_mode)):
                     predicted_xy = (float(prior[0]), float(prior[1]))
                 state.x, state.y, state.vx, state.vy = map(float, prior)
                 state.covariance = P
@@ -448,7 +461,7 @@ class CourtMapState:
                 continue
 
             x, y = state.x, state.y
-            if abs(x) > half_l + margin_m or abs(y) > half_w + margin_m:
+            if not _inside_world(x, y, court_obj, margin_m, court_mode):
                 self.tracks.pop(tid, None)
                 obj.x = obj.y = None
                 rejected_n += 1
@@ -518,7 +531,8 @@ class CourtMapState:
 def filter_confident_off_court(objects: list[schema.Tracked], status: dict,
                                court_model: str = "FIBA", *,
                                margin_x_m: float = FILTER_MARGIN_X_M,
-                               margin_y_m: float = FILTER_MARGIN_Y_M) -> tuple[list[schema.Tracked], list[schema.Tracked]]:
+                               margin_y_m: float = FILTER_MARGIN_Y_M,
+                               court_mode: str = "full") -> tuple[list[schema.Tracked], list[schema.Tracked]]:
     """只剔除“标定可信且世界坐标明确在球场外”的球员。
 
     预测、低置信、脚点截断、坏 H 或缺少审计信息的对象一律保留，遵守
@@ -527,7 +541,6 @@ def filter_confident_off_court(objects: list[schema.Tracked], status: dict,
     if not status.get("calib_ok") or status.get("reason") not in ("ok", "all_rejected"):
         return list(objects), []
     court_obj = court.COURTS.get(court_model, court.FIBA)
-    half_l, half_w = court_obj.half_length, court_obj.half_width
     audits = {int(a["track_id"]): a for a in status.get("tracks", [])}
     kept: list[schema.Tracked] = []
     dropped: list[schema.Tracked] = []
@@ -541,7 +554,7 @@ def filter_confident_off_court(objects: list[schema.Tracked], status: dict,
             continue
         x, y = obj.x, obj.y
         if x is not None and y is not None:
-            outside = abs(float(x)) > half_l + margin_x_m or abs(float(y)) > half_w + margin_y_m
+            outside = not _inside_world(x, y, court_obj, margin_x_m, court_mode, margin_y_m)
             if outside and audit.get("observed"):
                 dropped.append(obj)
                 continue
@@ -562,7 +575,8 @@ def apply_court_coords(objects: list[schema.Tracked],
                        image_shape: tuple[int, int] | None = None,
                        now_s: float | None = None,
                        calibration_status: dict | None = None,
-                       fps: float = 25.0) -> dict:
+                       fps: float = 25.0,
+                  court_mode: str = "full") -> dict:
     """原地写入 Tracked.x/y；传入持久 state 才启用跨帧平滑/预测。
 
     预测坐标强制 ``visible=False`` 且 ``conf<=0.35``；``tracks`` 返回逐轨迹

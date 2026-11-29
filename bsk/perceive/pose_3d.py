@@ -310,8 +310,10 @@ class Pose3DLifter:
     def __init__(self, court: Court = FIBA, image_size: tuple[int, int] = (1920, 1080),
                  depth_tau: float = 0.10, height_alpha: float = 0.15,
                  max_track_age: int = 30, fps: float = FPS_DEFAULT,
-                 prior: MotionPrior | None | bool = None):
+                 prior: MotionPrior | None | bool = None,
+                 court_mode: str = "full"):
         self.court = court
+        self.court_mode = court_mode
         self.image_size = (int(image_size[0]), int(image_size[1]))
         self.depth_tau = float(depth_tau)      # 深度 EMA 时间常数（秒）
         self.height_alpha = float(height_alpha)
@@ -393,6 +395,176 @@ class Pose3DLifter:
                           track_id=track_id, frame=int(frame),
                           prior=extra.get("prior") or {})
 
+    def lift_result_ground(self, kpts_px, bbox_px, H_court_to_pixel, track_id: int = -1,
+                           frame: int = 0, ground_xy=None) -> LiftResult | None:
+        """单应锚定的几何 2D→3D 提升（广播/半场 H 的稳健路径）。
+
+        不再从有噪声的单应强拆针孔相机：那会让地面射线翻转、脚点落到画面外。
+        这里用 H 把脚点/髋轴投到球场，再按人体比例生成三维关节；最终在世界坐标做
+        EMA。人物位置由标定严格锁定，姿态有真实高度和左右/前后维度，且不会因
+        R 的正交化误差或深度 EMA 漂移。
+        """
+        if H_court_to_pixel is None:
+            return None
+        H = np.asarray(H_court_to_pixel, dtype=np.float64)
+        if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+            return None
+        try:
+            Hi = np.linalg.inv(H)
+        except np.linalg.LinAlgError:
+            return None
+        k = np.asarray(kpts_px, dtype=np.float64)
+        if k.ndim != 2 or k.shape[0] != 17 or k.shape[1] < 2:
+            return None
+        conf = k[:, 2].copy() if k.shape[1] > 2 else np.ones(17)
+        uv = k[:, :2].copy()
+        finite = np.isfinite(uv).all(1)
+        if finite.sum() < 6:
+            return None
+        uv[~finite] = 0.0
+        conf[~finite] = 0.0
+        bbox = np.asarray(bbox_px, dtype=np.float64) if bbox_px is not None else None
+        if bbox is None or bbox.shape[0] < 4:
+            return None
+        x0, y0, x1, y1 = map(float, bbox[:4])
+        bh = max(y1 - y0, 1.0)
+
+        def to_court(p):
+            q = Hi @ np.array([p[0], p[1], 1.0], dtype=np.float64)
+            if abs(q[2]) < 1e-9:
+                return None
+            out = q[:2] / q[2]
+            return out if np.all(np.isfinite(out)) else None
+
+        # 与 2D 球场坐标完全共用脚点选择（踝点置信度/框内约束），避免 3D 用错踝点。
+        from bsk.perceive.court_map import foot_pixel
+        try:
+            fx, fy, foot_source = foot_pixel(
+                bbox, k, (self.image_size[1], self.image_size[0]), allow_ankles=True)
+            foot_px = np.array([fx, fy], dtype=np.float64)
+        except (TypeError, ValueError, IndexError):
+            foot_px = np.array([(x0 + x1) * 0.5, y1], dtype=np.float64)
+            foot_source = "bbox"
+        ground = np.asarray(ground_xy, dtype=np.float64) if ground_xy is not None else to_court(foot_px)
+        if ground is None or not np.all(np.isfinite(ground)):
+            return None
+        if self.court_mode == "half":
+            on_court = (-4.0 <= ground[0] <= self.court.half_length + 4.0
+                        and abs(ground[1]) <= self.court.half_width + 4.0)
+        else:
+            on_court = (abs(ground[0]) <= self.court.half_length + 4.0
+                        and abs(ground[1]) <= self.court.half_width + 4.0)
+        if not on_court:
+            return None
+
+        st = self._state(track_id, frame)
+        gap = frame - int(st.get("frame", frame))
+        dt = float(np.clip(gap / max(self.fps, 1.0), 0.0, 0.2))
+        axis = None
+        if finite[11] and finite[12] and conf[11] >= 0.2 and conf[12] >= 0.2:
+            lp, rp = to_court(uv[11]), to_court(uv[12])
+            if lp is not None and rp is not None:
+                axis = rp - lp
+                if np.linalg.norm(axis) < 0.25:
+                    axis = None
+        if axis is None:
+            p0 = to_court(np.array([(x0 + x1) * 0.5, y1]))
+            p1 = to_court(np.array([(x0 + x1) * 0.5 + 1.0, y1]))
+            axis = p1 - p0 if p0 is not None and p1 is not None else np.array([1.0, 0.0])
+        if np.linalg.norm(axis) < 1e-6:
+            axis = np.array([1.0, 0.0])
+        axis /= np.linalg.norm(axis)
+        prev_axis = st.get("axis_ground")
+        if prev_axis is not None and float(axis @ prev_axis) >= 0.0:
+            axis = 0.65 * axis + 0.35 * prev_axis
+            axis /= np.linalg.norm(axis)
+        perp = np.array([-axis[1], axis[0]])
+
+        prev_bh = float(st.get("bbox_h", bh))
+        stature = float(st.get("h_ground", REF_STATURE))
+        if prev_bh > 1.0:
+            stature = float(np.clip(stature * (bh / prev_bh) ** 0.15, 1.55, 2.20))
+        hip_v = float(np.mean(uv[11:13, 1])) if finite[11:13].any() else y0 + 0.55 * bh
+        xyz = np.zeros((17, 3), dtype=np.float64)
+        for j in range(17):
+            if conf[j] < 0.05:
+                continue
+            t = float(np.clip((y1 - uv[j, 1]) / bh, 0.0, 1.25))
+            lateral = (uv[j, 0] - foot_px[0]) / bh * stature * 0.9
+            depth = (hip_v - uv[j, 1]) / bh * stature * 0.16
+            xy = ground + axis * lateral + perp * depth
+            xyz[j] = [xy[0], xy[1], t * stature]
+        # 脚点：以标定脚点为中心左右分开，保证 ground 与 2D 反投影一致。
+        ankle_ids = []
+        bw = max(x1 - x0, 1.0)
+        for j in (15, 16):
+            if not finite[j]:
+                continue
+            px, py = uv[j]
+            if conf[j] >= 0.5 and (x0 - 0.1 * bw <= px <= x1 + 0.1 * bw
+                                   and y0 <= py <= y1 + 0.06 * bh):
+                ankle_ids.append(j)
+        if len(ankle_ids) == 2 and abs(uv[15, 0] - uv[16, 0]) > 0.8 * bw:
+            ankle_ids = []
+        elif len(ankle_ids) == 1 and conf[ankle_ids[0]] < 0.65:
+            ankle_ids = []
+        if len(ankle_ids) == 2:
+            left, right = ankle_ids
+            lp, rp = to_court(uv[left]), to_court(uv[right])
+            sep = rp - lp if lp is not None and rp is not None else axis * 0.25
+            if np.linalg.norm(sep) > 0.8:
+                sep = axis * 0.25
+            xyz[left, :2] = ground - 0.5 * sep
+            xyz[right, :2] = ground + 0.5 * sep
+            grounded = max(ankle_ids, key=lambda j: uv[j, 1])
+            raised = min(ankle_ids, key=lambda j: uv[j, 1])
+            xyz[grounded, 2] = 0.0
+            xyz[raised, 2] = float(np.clip(
+                (uv[grounded, 1] - uv[raised, 1]) / bh * stature * 0.7, 0.0, 0.45))
+        else:
+            for j in ankle_ids:
+                xyz[j, :2] = ground
+                xyz[j, 2] = 0.0
+        xyz[:, 2] = np.clip(xyz[:, 2], 0.0, 2.5)
+
+        # 世界坐标分两层平滑：脚点锚 + 相对骨架姿态。脚点不会被深度 EMA 拖走。
+        ground3 = np.array([ground[0], ground[1], 0.0])
+        offsets = xyz - ground3
+        prev_ground = st.get("ground_xy")
+        prev_offsets = st.get("offset_ground")
+        ground_s, offsets_s = ground.copy(), offsets
+        if prev_ground is not None:
+            dg = ground - prev_ground
+            lg = float(np.linalg.norm(dg))
+            if lg > 2.5:              # 镜头切换/跟踪重置：直接跟随新位置
+                ground_s = ground.copy()
+            elif lg > 0.35:           # 单帧瞬移基本是脚点误检，限制到 0.35m
+                ground_s = prev_ground + dg * (0.35 / lg)
+            else:
+                ground_s = ground.copy()
+        else:
+            ground_s = ground.copy()
+        if prev_offsets is not None and prev_offsets.shape == offsets.shape \
+                and (prev_ground is None or np.linalg.norm(prev_ground - ground) < 2.5):
+            a = 1.0 - math.exp(-dt / 0.09) if dt > 0 else 1.0
+            offsets_s = a * offsets + (1.0 - a) * prev_offsets
+            delta = offsets_s - prev_offsets
+            lens = np.linalg.norm(delta, axis=1)
+            max_step = 0.22 + 0.5 * dt
+            scale = np.minimum(1.0, max_step / np.maximum(lens, 1e-9))
+            offsets_s = prev_offsets + delta * scale[:, None]
+        else:
+            offsets_s = offsets
+        ground3 = np.array([ground_s[0], ground_s[1], 0.0])
+        xyz = offsets_s + ground3
+        st.update(xyz_ground=xyz, ground_xy=ground_s, offset_ground=offsets_s,
+                  axis_ground=axis, bbox_h=bh, h_ground=stature, frame=int(frame))
+        root = 0.5 * (xyz[11] + xyz[12])
+        return LiftResult(kpts3d=xyz, conf=conf, visible=conf >= VIS_CONF,
+                          root=root, ground=ground3, stature=stature,
+                          reproj_err_px=0.0, on_court=True,
+                          track_id=track_id, frame=int(frame))
+
     def lift_batch(self, poses, boxes: dict, H_court_to_pixel: np.ndarray, frame: int) -> dict:
         """批量入口：poses 为 schema.Pose2D 列表，boxes 为 {track_id: bbox_px}。"""
         out = {}
@@ -453,8 +625,12 @@ class Pose3DLifter:
         else:
             return None
         spread = float(np.linalg.norm(feet[0] - feet[1])) if foot_ok.all() else 0.0
-        on_court = (abs(fm[0]) <= self.court.half_length + 4.0
-                    and abs(fm[1]) <= self.court.half_width + 4.0)
+        if self.court_mode == "half":
+            on_court = (-4.0 <= fm[0] <= self.court.half_length + 4.0
+                        and abs(fm[1]) <= self.court.half_width + 4.0)
+        else:
+            on_court = (abs(fm[0]) <= self.court.half_length + 4.0
+                        and abs(fm[1]) <= self.court.half_width + 4.0)
 
         # ---------- 2) 身高（鼻/肩/髋 射线 ∩ 过脚点竖直线）----------
         h_est = _stature_from_vertical(cam, dirs, fm)

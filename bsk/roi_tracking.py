@@ -172,28 +172,21 @@ def apply_court_roi_from_calibration(
     tracker: ROITracker,
     H_inv: np.ndarray | None,
     img_shape: tuple[int, int],
+    court_model: str = "FIBA",
+    court_mode: str = "full",
 ):
     """从标定矩阵生成球场ROI掩码。"""
     if H_inv is None:
         return
     
-    from bsk.court import FIBA
-    
+    from bsk.court import COURTS, FIBA, project_court_polygon
+
     h, w = img_shape[:2]
     mask = np.zeros((h, w), dtype=np.uint8)
-    
-    # 球场角点（世界坐标）
-    corners_world = np.array([
-        [-FIBA.half_length, -FIBA.half_width, 1],
-        [FIBA.half_length, -FIBA.half_width, 1],
-        [FIBA.half_length, FIBA.half_width, 1],
-        [-FIBA.half_length, FIBA.half_width, 1],
-    ], dtype=np.float64)
-    
-    # 投影到像素坐标
-    corners_pixel = (H_inv @ corners_world.T).T
-    corners_pixel = corners_pixel[:, :2] / corners_pixel[:, 2:3]
-    corners_pixel = corners_pixel.astype(np.int32)
+    corners_pixel = project_court_polygon(H_inv, COURTS.get(court_model, FIBA), court_mode)
+    if not np.all(np.isfinite(corners_pixel)):
+        return
+    corners_pixel = np.rint(corners_pixel).astype(np.int32)
     
     # 填充多边形
     cv2.fillPoly(mask, [corners_pixel], 255)
