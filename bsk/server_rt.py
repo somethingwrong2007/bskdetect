@@ -351,8 +351,6 @@ def _lift_players_2d(poses: list[schema.Pose2D], objects: list[schema.Tracked],
     court_obj = court.FIBA
     boxes = {o.track_id: o.bbox_px for o in objects
              if o.category == "player" and o.bbox_px}
-    xy_by_id = {o.track_id: (o.x, o.y) for o in objects
-                if o.category == "player" and o.x is not None and o.y is not None}
     side = int(getattr(cal, "court_side", 1)) if cal is not None else 1
     out: list[Player3D] = []
     for pose in poses:
@@ -365,12 +363,20 @@ def _lift_players_2d(poses: list[schema.Pose2D], objects: list[schema.Tracked],
         x0, _y0, x1, y1 = map(float, bbox)
         foot_x, foot_y = (x0 + x1) * 0.5, y1
         scale = max(y1 - _y0, 1.0)
-        if pose.track_id in xy_by_id:
-            gx, gy = xy_by_id[pose.track_id]
-            if side < 0:
-                gx = -gx
-            ground = np.array([gx, gy, 0.0])
-        else:
+        ground = None
+        if cal is not None:
+            from bsk.perceive.court_map import foot_pixel, pixel_to_court
+            try:
+                fx, fy, _ = foot_pixel(bbox, k2, (h, w), allow_ankles=True)
+                xy = pixel_to_court(np.asarray(cal.H, dtype=np.float64), fx, fy)
+                if xy is not None:
+                    gx, gy = xy
+                    if side < 0:
+                        gx = -gx
+                    ground = np.array([gx, gy, 0.0])
+            except (TypeError, ValueError, IndexError):
+                ground = None
+        if ground is None:
             ground = np.array([(foot_x / w - 0.5) * court_obj.length,
                                (0.5 - foot_y / h) * court_obj.width, 0.0])
         k3 = np.empty((17, 3), dtype=np.float64)
@@ -412,16 +418,13 @@ def _lift_players(vid: str, poses: list[schema.Pose2D], objects: list[schema.Tra
                          getattr(cal, "court_mode", "full"))
     boxes = {o.track_id: o.bbox_px for o in objects
              if o.category == "player" and o.bbox_px}
-    court_xy = {o.track_id: (o.x, o.y) for o in objects
-                if o.category == "player" and o.x is not None and o.y is not None}
     t0 = time.time()
     out: list[Player3D] = []
     for p in poses:
         k = np.asarray(p.kpts, dtype=np.float64)
         res = None
         if getattr(cal, "source", "") == "pr16_points":
-            res = lifter.lift_result_ground(k, boxes.get(p.track_id), H, p.track_id, frame,
-                                            ground_xy=court_xy.get(p.track_id))
+            res = lifter.lift_result_ground(k, boxes.get(p.track_id), H, p.track_id, frame)
         if res is None:
             res = lifter.lift_result(k, boxes.get(p.track_id), H, p.track_id, frame)
         if res is None or not bool(res.visible.any()):

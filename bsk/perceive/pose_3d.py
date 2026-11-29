@@ -396,7 +396,7 @@ class Pose3DLifter:
                           prior=extra.get("prior") or {})
 
     def lift_result_ground(self, kpts_px, bbox_px, H_court_to_pixel, track_id: int = -1,
-                           frame: int = 0, ground_xy=None) -> LiftResult | None:
+                           frame: int = 0) -> LiftResult | None:
         """单应锚定的几何 2D→3D 提升（广播/半场 H 的稳健路径）。
 
         不再从有噪声的单应强拆针孔相机：那会让地面射线翻转、脚点落到画面外。
@@ -445,7 +445,7 @@ class Pose3DLifter:
         except (TypeError, ValueError, IndexError):
             foot_px = np.array([(x0 + x1) * 0.5, y1], dtype=np.float64)
             foot_source = "bbox"
-        ground = np.asarray(ground_xy, dtype=np.float64) if ground_xy is not None else to_court(foot_px)
+        ground = to_court(foot_px)
         if ground is None or not np.all(np.isfinite(ground)):
             return None
         if self.court_mode == "half":
@@ -533,17 +533,9 @@ class Pose3DLifter:
         prev_ground = st.get("ground_xy")
         prev_offsets = st.get("offset_ground")
         ground_s, offsets_s = ground.copy(), offsets
-        if prev_ground is not None:
-            dg = ground - prev_ground
-            lg = float(np.linalg.norm(dg))
-            if lg > 2.5:              # 镜头切换/跟踪重置：直接跟随新位置
-                ground_s = ground.copy()
-            elif lg > 0.35:           # 单帧瞬移基本是脚点误检，限制到 0.35m
-                ground_s = prev_ground + dg * (0.35 / lg)
-            else:
-                ground_s = ground.copy()
-        else:
-            ground_s = ground.copy()
+        # 地面锚必须逐帧等于当前识别脚点的反投影，不再做额外 EMA/限幅。
+        # 上一帧 ground 只用于识别镜头切换并重置姿态偏移，不参与位置平滑。
+        ground_s = ground.copy()
         if prev_offsets is not None and prev_offsets.shape == offsets.shape \
                 and (prev_ground is None or np.linalg.norm(prev_ground - ground) < 2.5):
             a = 1.0 - math.exp(-dt / 0.09) if dt > 0 else 1.0
