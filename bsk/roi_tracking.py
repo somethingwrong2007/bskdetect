@@ -172,28 +172,41 @@ def apply_court_roi_from_calibration(
     tracker: ROITracker,
     H_inv: np.ndarray | None,
     img_shape: tuple[int, int],
+    world_roi: np.ndarray | list[list[float]] | None = None,
 ):
-    """从标定矩阵生成球场ROI掩码。"""
+    """从标定矩阵生成球场 ROI 掩码；半场标定只使用其可信世界 ROI。"""
     if H_inv is None:
         return
-    
+
     from bsk.court import FIBA
-    
+
     h, w = img_shape[:2]
     mask = np.zeros((h, w), dtype=np.uint8)
-    
-    # 球场角点（世界坐标）
-    corners_world = np.array([
-        [-FIBA.half_length, -FIBA.half_width, 1],
-        [FIBA.half_length, -FIBA.half_width, 1],
-        [FIBA.half_length, FIBA.half_width, 1],
-        [-FIBA.half_length, FIBA.half_width, 1],
-    ], dtype=np.float64)
-    
+    H = np.asarray(H_inv, dtype=np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return
+
+    if world_roi is None:
+        corners_world = np.asarray([
+            [-FIBA.half_length, -FIBA.half_width],
+            [FIBA.half_length, -FIBA.half_width],
+            [FIBA.half_length, FIBA.half_width],
+            [-FIBA.half_length, FIBA.half_width],
+        ], dtype=np.float64)
+    else:
+        corners_world = np.asarray(world_roi, dtype=np.float64)
+        if corners_world.shape != (4, 2) or not np.all(np.isfinite(corners_world)):
+            return
+    corners_world = np.hstack([corners_world, np.ones((4, 1), dtype=np.float64)])
+
     # 投影到像素坐标
-    corners_pixel = (H_inv @ corners_world.T).T
+    corners_pixel = (H @ corners_world.T).T
+    if np.any(np.abs(corners_pixel[:, 2]) < 1e-9):
+        return
     corners_pixel = corners_pixel[:, :2] / corners_pixel[:, 2:3]
-    corners_pixel = corners_pixel.astype(np.int32)
+    if not np.all(np.isfinite(corners_pixel)):
+        return
+    corners_pixel = np.clip(np.rint(corners_pixel), -100000, 100000).astype(np.int32)
     
     # 填充多边形
     cv2.fillPoly(mask, [corners_pixel], 255)
